@@ -1,8 +1,10 @@
 import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useMatch } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { BasketProvider } from './context/BasketContext';
 
+import { Button } from './components/ui/button';
+import { FeedbackProvider } from './components/shared';
 import { Login } from './pages/Login';
 import { AdminLayout } from './components/admin/AdminLayout';
 import { AdminOverview } from './pages/admin/AdminOverview';
@@ -24,18 +26,36 @@ const RequireAuth: React.FC<{ children: React.ReactNode; role?: 'ADMIN' | 'BRANC
   children,
   role,
 }) => {
-  const { user, token, loading, isAdmin } = useAuth();
+  const { user, token, loading, isAdmin, connectionError, refreshUser } = useAuth();
+  const location = useLocation();
+  const branchOrder = useMatch('/branch/orders/:id');
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-vanilla-100 flex items-center justify-center text-xs font-bold text-chocolate-600">
-        Loading Waffle HQ...
+      <div className="min-h-screen flex items-center justify-center text-sm font-semibold text-chocolate-600">
+        Loading Waffle HQ…
+      </div>
+    );
+  }
+
+  if (token && !user && connectionError) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <p className="font-display font-bold text-xl">Can&apos;t reach the warehouse</p>
+        <p className="text-sm text-chocolate-600 max-w-sm">{connectionError} You are still signed in.</p>
+        <Button onClick={refreshUser}>Try again</Button>
       </div>
     );
   }
 
   if (!token || !user) {
-    return <Navigate to="/login" replace />;
+    // Remember where they were headed, e.g. an order opened from its QR code
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+  }
+
+  // The QR code on a delivery opens the branch page; send admins to the same order on their side
+  if (role === 'BRANCH' && isAdmin && branchOrder) {
+    return <Navigate to={`/admin/orders?orderId=${branchOrder.params.id}`} replace />;
   }
 
   if (role === 'ADMIN' && !isAdmin) {
@@ -56,9 +76,8 @@ const RootRedirect: React.FC = () => {
 };
 
 const AdminShell: React.FC = () => {
-  const navigate = useNavigate();
   return (
-    <AdminLayout onQuickAddStock={() => navigate('/admin/inventory?action=add-stock')}>
+    <AdminLayout>
       <Routes>
         <Route path="overview" element={<AdminOverview />} />
         <Route path="inventory" element={<AdminInventory />} />
@@ -91,7 +110,8 @@ const BranchShell: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <AuthProvider>
-      <BasketProvider>
+      <FeedbackProvider>
+        <BasketProvider>
         <BrowserRouter>
           <Routes>
             <Route path="/login" element={<Login />} />
@@ -119,6 +139,7 @@ export const App: React.FC = () => {
           </Routes>
         </BrowserRouter>
       </BasketProvider>
+      </FeedbackProvider>
     </AuthProvider>
   );
 };

@@ -1,68 +1,65 @@
-import React, { useEffect } from 'react';
+import React from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { X } from 'lucide-react';
+import { useDialog } from '@/hooks/useDialog';
 
 interface SheetProps {
   open: boolean;
   onClose: () => void;
   title: string;
   subtitle?: string;
+  wide?: boolean;
+  /** Stays visible below the scrolling content */
+  footer?: React.ReactNode;
   children: React.ReactNode;
 }
 
-export const Sheet: React.FC<SheetProps> = ({ open, onClose, title, subtitle, children }) => {
+const Panel: React.FC<Omit<SheetProps, 'open'>> = ({ onClose, title, subtitle, wide, footer, children }) => {
   const reduce = useReducedMotion();
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    if (open) {
-      document.body.style.overflow = 'hidden';
-      window.addEventListener('keydown', onKey);
-    }
-    return () => {
-      document.body.style.overflow = 'unset';
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [open, onClose]);
-
+  const ref = useDialog<HTMLElement>(true, onClose);
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <motion.div
-            initial={reduce ? false : { opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={reduce ? undefined : { opacity: 0 }}
-            transition={{ duration: 0.18 }}
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <motion.div
+        initial={reduce ? false : { opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={reduce ? undefined : { opacity: 0 }}
+        transition={{ duration: 0.18 }}
+        onClick={onClose}
+        className="fixed inset-0 bg-chocolate-900/50"
+      />
+      <motion.aside
+        ref={ref}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        initial={reduce ? false : { x: '100%' }}
+        animate={{ x: 0 }}
+        exit={reduce ? undefined : { x: '100%' }}
+        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+        className={`relative w-full ${wide ? 'max-w-xl' : 'max-w-md'} bg-milk-white h-full shadow-soft-lg flex flex-col outline-none`}
+      >
+        <div className="px-5 sm:px-6 py-4 border-b border-vanilla-300 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="font-display font-bold text-xl text-dark-chocolate">{title}</h2>
+            {subtitle && <p className="text-sm text-chocolate-600 truncate">{subtitle}</p>}
+          </div>
+          <button
+            type="button"
             onClick={onClose}
-            className="fixed inset-0 bg-chocolate-900/45 backdrop-blur-[2px]"
-          />
-          <motion.aside
-            initial={reduce ? false : { x: '100%' }}
-            animate={{ x: 0 }}
-            exit={reduce ? undefined : { x: '100%' }}
-            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 w-full max-w-md bg-milk-white h-full shadow-soft-lg border-l border-vanilla-300 flex flex-col"
+            aria-label="Close panel"
+            className="w-10 h-10 shrink-0 -mr-2 rounded-btn flex items-center justify-center text-chocolate-500 hover:bg-vanilla-200"
           >
-            <div className="px-5 py-4 border-b border-vanilla-200 flex items-center justify-between bg-vanilla-100/60">
-              <div>
-                <h3 className="font-display font-bold text-lg text-chocolate-900">{title}</h3>
-                {subtitle && <p className="text-xs text-chocolate-500">{subtitle}</p>}
-              </div>
-              <button
-                onClick={onClose}
-                aria-label="Close panel"
-                className="p-2 rounded-xl text-chocolate-500 hover:bg-vanilla-200 transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-5">{children}</div>
-          </motion.aside>
+            <X className="w-5 h-5" />
+          </button>
         </div>
-      )}
-    </AnimatePresence>
+        <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5">{children}</div>
+        {footer && <div className="px-5 sm:px-6 py-4 border-t border-vanilla-300">{footer}</div>}
+      </motion.aside>
+    </div>
   );
 };
+
+export const Sheet: React.FC<SheetProps> = ({ open, ...props }) =>
+  createPortal(<AnimatePresence>{open && <Panel {...props} />}</AnimatePresence>, document.body);

@@ -2,6 +2,9 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { dbQuery } from '../db.js';
 
+if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
+  console.warn('JWT_SECRET is not set: sign-in tokens use the default key from the source code. Set it before going live.');
+}
 export const JWT_SECRET = process.env.JWT_SECRET || 'waffle_wisk_secret_key_2026_super_secure';
 
 export type AppRole = 'ADMIN' | 'BRANCH';
@@ -54,8 +57,8 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
     }
 
     const canonicalRole = normalizeRole(dbUser.role);
-    if (canonicalRole === 'BRANCH' && dbUser.branch_status && dbUser.branch_status !== 'Active') {
-      return res.status(403).json({ error: 'This branch account has been deactivated by Main Admin.' });
+    if (canonicalRole === 'BRANCH' && dbUser.branch_status !== 'Active') {
+      return res.status(401).json({ error: 'This branch account has been deactivated by Main Admin.' });
     }
 
     req.user = {
@@ -70,7 +73,7 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
     };
     return next();
   } catch {
-    return res.status(403).json({ error: 'Invalid or expired token' });
+    return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
   }
 }
 

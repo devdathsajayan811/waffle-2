@@ -32,6 +32,13 @@ export function removeAuthToken() {
   localStorage.removeItem('waffle_token');
 }
 
+/** status 0 means the server could not be reached at all. */
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers: Record<string, string> = {
@@ -53,7 +60,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       headers,
     });
   } catch {
-    throw new Error('Network error: Unable to connect to Waffle HQ server.');
+    throw new ApiError(0, "Can't reach Waffle HQ. Check your connection and try again.");
   }
 
   const isLoginRequest = endpoint.startsWith('/auth/login');
@@ -63,7 +70,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     if (window.location.pathname !== '/login') {
       window.location.href = '/login';
     }
-    throw new Error('Session expired. Please sign in again.');
+    throw new ApiError(401, 'Session expired. Please sign in again.');
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -71,18 +78,18 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (!contentType.includes('application/json') || rawText.trim().startsWith('<!DOCTYPE') || rawText.trim().startsWith('<html')) {
     console.error(`Non-JSON response from ${API_BASE}${endpoint} (HTTP ${response.status}):`, rawText.slice(0, 300));
-    throw new Error(`Server returned an unexpected HTML response (HTTP ${response.status}).`);
+    throw new ApiError(response.ok ? 502 : response.status, 'Waffle HQ is not responding properly. Please try again in a moment.');
   }
 
   let data: any;
   try {
     data = JSON.parse(rawText);
   } catch {
-    throw new Error('Server returned invalid JSON.');
+    throw new ApiError(502, 'Waffle HQ is not responding properly. Please try again in a moment.');
   }
 
   if (!response.ok) {
-    throw new Error(data.error || `Request failed (${response.status})`);
+    throw new ApiError(response.status, data.error || `Request failed (${response.status})`);
   }
 
   return data as T;
@@ -145,13 +152,13 @@ export const api = {
   },
 
   // Waffle HQ Orders
-  hqGetOrders: (params?: { status?: string; branch_id?: string; search?: string; start_date?: string; end_date?: string }) => {
+  hqGetOrders: (params?: { status?: string; branch_id?: string; search?: string; from?: string; to?: string }) => {
     const q = new URLSearchParams();
     if (params?.status) q.append('status', params.status);
     if (params?.branch_id) q.append('branch_id', params.branch_id);
     if (params?.search) q.append('search', params.search);
-    if (params?.start_date) q.append('start_date', params.start_date);
-    if (params?.end_date) q.append('end_date', params.end_date);
+    if (params?.from) q.append('from', params.from);
+    if (params?.to) q.append('to', params.to);
     return request<HqOrder[]>(`/hq/orders?${q.toString()}`);
   },
   hqGetOrder: (id: string | number) => request<HqOrder>(`/hq/orders/${id}`),

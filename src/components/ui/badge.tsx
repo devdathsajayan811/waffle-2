@@ -8,7 +8,7 @@ export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
 export const Badge: React.FC<BadgeProps> = ({ className, tone = 'neutral', ...props }) => {
   const tones: Record<string, string> = {
     green: 'bg-pistachio-green text-emerald-950',
-    orange: 'bg-waffle-100 text-caramel-brown',
+    orange: 'bg-waffle-200 text-waffle-900',
     red: 'bg-strawberry-pink text-rose-950',
     blue: 'bg-ice-blue text-sky-950',
     lavender: 'bg-blueberry-lavender text-purple-950',
@@ -17,7 +17,7 @@ export const Badge: React.FC<BadgeProps> = ({ className, tone = 'neutral', ...pr
   return (
     <span
       className={cn(
-        'inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap',
+        'inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold leading-none whitespace-nowrap',
         tones[tone],
         className
       )}

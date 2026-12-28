@@ -2,21 +2,22 @@ import { Router, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { dbQuery } from '../db.js';
+import { text } from '../http.js';
 import { JWT_SECRET, AuthenticatedRequest, authenticateToken, normalizeRole } from '../middleware/auth.js';
 
 const router = Router();
 
 // Unified Login (Auto-detects ADMIN vs BRANCH role)
 router.post('/login', (req, res) => {
-  const { identifier, password } = req.body;
+  const term = text(req.body.identifier);
+  const password = String(req.body.password ?? '');
 
-  if (!identifier || !password) {
+  if (!term || !password) {
     return res.status(400).json({ error: 'Account ID / email and password are required' });
   }
 
-  const term = identifier.trim();
   const user = dbQuery.get(
-    `SELECT u.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.status as branch_status
+    `SELECT u.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone, b.status as branch_status
      FROM users u
      LEFT JOIN hq_branches b ON u.branch_id = b.id
      WHERE (LOWER(u.email) = LOWER(?) OR LOWER(u.username) = LOWER(?) OR LOWER(b.branch_code) = LOWER(?))`,
@@ -27,18 +28,13 @@ router.post('/login', (req, res) => {
     return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
   }
 
-  if (user.status !== 'ACTIVE') {
-    return res.status(403).json({ error: 'This account is disabled. Please contact the Main Admin.' });
+  if (!bcrypt.compareSync(password, user.password_hash)) {
+    return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
   }
 
   const canonicalRole = normalizeRole(user.role);
-  if (canonicalRole === 'BRANCH' && user.branch_status && user.branch_status !== 'Active') {
-    return res.status(403).json({ error: 'This branch account is currently inactive. Please contact the Main Admin.' });
-  }
-
-  const isPasswordValid = bcrypt.compareSync(password, user.password_hash);
-  if (!isPasswordValid) {
-    return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
+  if (user.status !== 'ACTIVE' || (canonicalRole === 'BRANCH' && user.branch_status !== 'Active')) {
+    return res.status(403).json({ error: 'This account is not active. Please contact the Main Admin.' });
   }
 
   dbQuery.run('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
@@ -49,6 +45,10 @@ router.post('/login', (req, res) => {
   );
 
   const payload = {
+    status: user.status,
+    branch_status: user.branch_status || null,
+    contact_person: user.contact_person || null,
+    branch_phone: user.branch_phone || null,
     id: user.id,
     name: user.name,
     email: user.email,
@@ -95,7 +95,9 @@ router.get('/me', authenticateToken, (req: AuthenticatedRequest, res: Response) 
 
 // Change Password
 router.post('/change-password', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const { currentPassword, newPassword, confirmPassword } = req.body;
+  const [currentPassword, newPassword, confirmPassword] = ['currentPassword', 'newPassword', 'confirmPassword'].map((k) =>
+    String(req.body[k] ?? '')
+  );
 
   if (!currentPassword || !newPassword || !confirmPassword) {
     return res.status(400).json({ error: 'All fields are required' });

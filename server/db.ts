@@ -13,7 +13,8 @@ const serverDir =
       : path.resolve(process.cwd(), 'server');
 
 const isVercel = !!(process.env.VERCEL || process.env.NOW_BUILDER);
-const dbPath = isVercel ? '/tmp/waffle_wisk.db' : path.resolve(serverDir, '../waffle_wisk.db');
+const dbPath =
+  process.env.WAFFLE_DB_PATH || (isVercel ? '/tmp/waffle_wisk.db' : path.resolve(serverDir, '../waffle_wisk.db'));
 const uploadsDir = isVercel ? '/tmp/uploads' : path.resolve(serverDir, '../uploads');
 
 if (!fs.existsSync(uploadsDir)) {
@@ -32,9 +33,11 @@ export function saveDb() {
     try {
       const data = dbInstance.export();
       const buffer = Buffer.from(data);
-      fs.writeFileSync(dbPath, buffer);
+      // Write beside the database, then swap it in, so a crash mid-write can't corrupt it
+      fs.writeFileSync(`${dbPath}.tmp`, buffer);
+      fs.renameSync(`${dbPath}.tmp`, dbPath);
     } catch (err) {
-      console.warn('Database save skipped or failed:', err);
+      console.error('DATABASE SAVE FAILED - recent changes exist in memory only:', err);
     }
   }
 }
@@ -86,8 +89,8 @@ export async function getDb(): Promise<Database> {
   const altRepoDbPath = path.resolve(serverDir, '../waffle_wisk.db');
 
   let fileToLoad: string | null = null;
-  if (fs.existsSync(dbPath)) {
-    fileToLoad = dbPath;
+  if (fs.existsSync(dbPath) || process.env.WAFFLE_DB_PATH) {
+    fileToLoad = fs.existsSync(dbPath) ? dbPath : null;
   } else if (fs.existsSync(repoDbPath)) {
     fileToLoad = repoDbPath;
   } else if (fs.existsSync(altRepoDbPath)) {
@@ -106,7 +109,9 @@ export async function getDb(): Promise<Database> {
         }
       }
     } catch (e) {
-      console.warn('Failed reading DB file, creating fresh DB:', e);
+      const backup = `${fileToLoad}.unreadable-${Date.now()}`;
+      fs.copyFileSync(fileToLoad, backup);
+      console.error(`Could not read the database. Kept a copy at ${backup} and started a fresh one:`, e);
       dbInstance = new SQL.Database();
     }
   } else {
@@ -806,8 +811,22 @@ export async function initDb() {
   `);
 
   saveDb();
-  seedData();
-  seedHqData();
+  dbQuery.transaction(() => {
+    seedData();
+    seedHqData();
+    retireLegacyAccounts();
+  });
+}
+
+/**
+ * The old point-of-sale demo logins don't belong to a cart. One of them ("staff") was linked to WW-001 as a
+ * second login, which broke signing in as WW-001, listed that branch twice and sent password resets to the wrong account.
+ */
+function retireLegacyAccounts() {
+  dbQuery.run(
+    `UPDATE users SET status = 'DISABLED', branch_id = NULL
+     WHERE role != 'ADMIN' AND email IN ('staff@wafflewisk.com', 'rahul@wafflewisk.com', 'warehouse@waffleandwhisk.com', 'manager@waffleandwhisk.com')`
+  );
 }
 
 function seedData() {
@@ -1181,30 +1200,51 @@ function seedHqData() {
     }
   }
 
-  // Link legacy staff user to WW-001 if present
-  dbQuery.run(`UPDATE users SET role = 'BRANCH', branch_id = ? WHERE username = 'staff'`, [branchIds['WW-001']]);
-
   // Seed 16 central raw materials across the 8 categories
   const mats = [
-    { sku: 'MAT-001', name: 'Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Rich Belgian chocolate drizzle (500 ml squeeze bottle)', img: '/assets/chocolate-sauce.jpg', unit: 'Bottles', inc: 1, min: 4, cost: 165, phys: 10, res: 5 },
-    { sku: 'MAT-002', name: 'White Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Silky ivory cocoa topping (500 ml bottle)', img: '/assets/white-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 175, phys: 8, res: 0 },
-    { sku: 'MAT-003', name: 'Dark Chocolate Sauce', cat: 'Chocolate and spreads', desc: '70% Belgian dark ganache sauce (500 ml bottle)', img: '/assets/dark-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 185, phys: 2, res: 0 }, // LOW STOCK: Only 2 left
-    { sku: 'MAT-004', name: 'Belgian Waffle Premix', cat: 'Waffle ingredients', desc: 'Signature crisp-golden waffle batter mix (5 kg pack)', img: '/assets/premix.jpg', unit: 'Kilograms', inc: 1, min: 10, cost: 190, phys: 40, res: 5 },
-    { sku: 'MAT-005', name: 'Artisanal Pastry Flour', cat: 'Waffle ingredients', desc: 'Fine sifted baking flour', img: '/assets/flour.jpg', unit: 'Kilograms', inc: 1, min: 8, cost: 65, phys: 30, res: 0 },
-    { sku: 'MAT-006', name: 'Fresh Whole Milk', cat: 'Dairy', desc: 'Chilled full-cream milk (1 L carton)', img: '/assets/milk.jpg', unit: 'Litres', inc: 1, min: 8, cost: 68, phys: 22, res: 4 },
-    { sku: 'MAT-007', name: 'Unsalted Cultured Butter', cat: 'Dairy', desc: 'Creamery butter blocks (500 g)', img: '/assets/butter.jpg', unit: 'Kilograms', inc: 0.5, min: 4, cost: 520, phys: 12, res: 0 },
-    { sku: 'MAT-008', name: 'Farm Fresh Eggs', cat: 'Dairy', desc: 'Grade-A fresh eggs (30 pcs tray)', img: '/assets/eggs.svg', unit: 'Packets', inc: 1, min: 4, cost: 210, phys: 14, res: 0 },
-    { sku: 'MAT-009', name: 'Fine Castor Sugar', cat: 'Other materials', desc: 'Dissolves smoothly for batters & dusting', img: '/assets/sugar-jar.svg', unit: 'Kilograms', inc: 1, min: 5, cost: 75, phys: 18, res: 0 },
-    { sku: 'MAT-010', name: 'Strawberry Compote Topping', cat: 'Fruits', desc: 'Chunky ruby strawberry fruit glaze', img: '/assets/strawberry-topping.jpg', unit: 'Bottles', inc: 1, min: 3, cost: 240, phys: 0, res: 0 }, // OUT OF STOCK example
-    { sku: 'MAT-011', name: 'Pure Amber Maple Syrup', cat: 'Syrups', desc: 'Canadian Grade-A amber maple syrup (1 L)', img: '/assets/maple-syrup.svg', unit: 'Litres', inc: 1, min: 4, cost: 480, phys: 9, res: 0 },
-    { sku: 'MAT-012', name: 'Madagascar Vanilla Ice Cream', cat: 'Toppings', desc: 'Scoopable artisan gelato tub (4 L)', img: '/assets/ice-cream.svg', unit: 'Boxes', inc: 1, min: 3, cost: 640, phys: 10, res: 0 },
-    { sku: 'MAT-013', name: 'Waffle Packaging Boxes', cat: 'Packaging', desc: 'Ventilated eco kraft clamshell (50 pcs/box)', img: '/assets/waffle-packaging.svg', unit: 'Boxes', inc: 1, min: 6, cost: 240, phys: 24, res: 2 },
-    { sku: 'MAT-014', name: 'Beverage Paper Cups', cat: 'Packaging', desc: '350 ml insulated cups with lids (50 pcs/pack)', img: '/assets/paper-cups.svg', unit: 'Packets', inc: 1, min: 5, cost: 185, phys: 16, res: 0 },
-    { sku: 'MAT-015', name: 'Disposable Wooden Spoons', cat: 'Packaging', desc: 'Food-grade birchwood dessert spoons (100 pcs/pack)', img: '/assets/cutlery.svg', unit: 'Packets', inc: 1, min: 5, cost: 130, phys: 20, res: 0 },
-    { sku: 'MAT-016', name: 'Café Serviette Napkins', cat: 'Other materials', desc: '2-ply embossed table napkins (100 pcs/pack)', img: '/assets/napkins.svg', unit: 'Packets', inc: 1, min: 6, cost: 60, phys: 28, res: 0 },
+    { sku: 'MAT-001', name: 'Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Rich Belgian chocolate drizzle (500 ml squeeze bottle)', img: '/assets/chocolate-sauce.jpg', unit: 'Bottles', inc: 1, min: 4, cost: 165, phys: 10 },
+    { sku: 'MAT-002', name: 'White Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Silky ivory cocoa topping (500 ml bottle)', img: '/assets/white-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 175, phys: 8 },
+    { sku: 'MAT-003', name: 'Dark Chocolate Sauce', cat: 'Chocolate and spreads', desc: '70% Belgian dark ganache sauce (500 ml bottle)', img: '/assets/dark-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 185, phys: 2 }, // LOW STOCK: Only 2 left
+    { sku: 'MAT-004', name: 'Belgian Waffle Premix', cat: 'Waffle ingredients', desc: 'Signature crisp-golden waffle batter mix (5 kg pack)', img: '/assets/premix.jpg', unit: 'Kilograms', inc: 1, min: 10, cost: 190, phys: 40 },
+    { sku: 'MAT-005', name: 'Artisanal Pastry Flour', cat: 'Waffle ingredients', desc: 'Fine sifted baking flour', img: '/assets/flour.jpg', unit: 'Kilograms', inc: 1, min: 8, cost: 65, phys: 30 },
+    { sku: 'MAT-006', name: 'Fresh Whole Milk', cat: 'Dairy', desc: 'Chilled full-cream milk (1 L carton)', img: '/assets/milk.jpg', unit: 'Litres', inc: 1, min: 8, cost: 68, phys: 22 },
+    { sku: 'MAT-007', name: 'Unsalted Cultured Butter', cat: 'Dairy', desc: 'Creamery butter blocks (500 g)', img: '/assets/butter.jpg', unit: 'Kilograms', inc: 0.5, min: 4, cost: 520, phys: 12 },
+    { sku: 'MAT-008', name: 'Farm Fresh Eggs', cat: 'Dairy', desc: 'Grade-A fresh eggs (30 pcs tray)', img: '/assets/eggs.svg', unit: 'Packets', inc: 1, min: 4, cost: 210, phys: 14 },
+    { sku: 'MAT-009', name: 'Fine Castor Sugar', cat: 'Other materials', desc: 'Dissolves smoothly for batters & dusting', img: '/assets/sugar-jar.svg', unit: 'Kilograms', inc: 1, min: 5, cost: 75, phys: 18 },
+    { sku: 'MAT-010', name: 'Strawberry Compote Topping', cat: 'Fruits', desc: 'Chunky ruby strawberry fruit glaze', img: '/assets/strawberry-topping.jpg', unit: 'Bottles', inc: 1, min: 3, cost: 240, phys: 0 }, // OUT OF STOCK example
+    { sku: 'MAT-011', name: 'Pure Amber Maple Syrup', cat: 'Syrups', desc: 'Canadian Grade-A amber maple syrup (1 L)', img: '/assets/maple-syrup.svg', unit: 'Litres', inc: 1, min: 4, cost: 480, phys: 11 },
+    { sku: 'MAT-012', name: 'Madagascar Vanilla Ice Cream', cat: 'Toppings', desc: 'Scoopable artisan gelato tub (4 L)', img: '/assets/ice-cream.svg', unit: 'Boxes', inc: 1, min: 3, cost: 640, phys: 10 },
+    { sku: 'MAT-013', name: 'Waffle Packaging Boxes', cat: 'Packaging', desc: 'Ventilated eco kraft clamshell (50 pcs/box)', img: '/assets/waffle-packaging.svg', unit: 'Boxes', inc: 1, min: 6, cost: 240, phys: 24 },
+    { sku: 'MAT-014', name: 'Beverage Paper Cups', cat: 'Packaging', desc: '350 ml insulated cups with lids (50 pcs/pack)', img: '/assets/paper-cups.svg', unit: 'Packets', inc: 1, min: 5, cost: 185, phys: 20 },
+    { sku: 'MAT-015', name: 'Disposable Wooden Spoons', cat: 'Packaging', desc: 'Food-grade birchwood dessert spoons (100 pcs/pack)', img: '/assets/cutlery.svg', unit: 'Packets', inc: 1, min: 5, cost: 130, phys: 20 },
+    { sku: 'MAT-016', name: 'Café Serviette Napkins', cat: 'Other materials', desc: '2-ply embossed table napkins (100 pcs/pack)', img: '/assets/napkins.svg', unit: 'Packets', inc: 1, min: 6, cost: 60, phys: 28 },
   ];
 
   const matIds: Record<string, number> = {};
+  const moveStock = (
+    sku: string,
+    type: string,
+    physDelta: number,
+    resDelta: number,
+    when: string,
+    reason: string,
+    ref?: { orderId: number; branchId: number; actor: string }
+  ) => {
+    if (!physDelta && !resDelta) return;
+    const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [matIds[sku]]);
+    const phys = Number(inv.physical_quantity);
+    const res = Number(inv.reserved_quantity);
+    dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, reserved_quantity = ? WHERE material_id = ?`, [
+      phys + physDelta,
+      res + resDelta,
+      matIds[sku],
+    ]);
+    dbQuery.run(
+      `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))`,
+      [matIds[sku], type, physDelta, resDelta, phys, phys + physDelta, res, res + resDelta, ref?.orderId ?? null, ref?.branchId ?? null, ref?.actor ?? 'Main Admin', reason, when]
+    );
+  };
   for (const m of mats) {
     const mRes = dbQuery.run(
       `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
@@ -1214,62 +1254,83 @@ function seedHqData() {
     const mId = mRes.lastInsertRowid;
     matIds[m.sku] = mId;
 
-    dbQuery.run(
-      `INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, ?, ?)`,
-      [mId, m.phys, m.res]
-    );
-
-    if (m.phys > 0) {
-      dbQuery.run(
-        `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
-         VALUES (?, 'Stock added', ?, 0, 0, ?, 0, 0, 'Main Admin', 'Initial central warehouse stock')`,
-        [mId, m.phys, m.phys]
-      );
-    }
+    dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [mId]);
+    moveStock(m.sku, 'Stock added', m.phys, 0, '-2 days', 'Opening warehouse stock');
   }
 
-  // Seed sample HQ orders aligned with reserved quantities (MAT-001: 5 res, MAT-004: 5 res, MAT-006: 4 res, MAT-013: 2 res)
-  const ord1 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at)
-     VALUES ('WW-ORD-0001', ?, 'Waffle & Whisk — Cart 01', 'Preparing', 'Morning rush replenishment', 'SEED-ORD-1', datetime('now', '-2 hours'), datetime('now', '-1 hour'))`,
-    [branchIds['WW-001']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Chocolate Sauce', '/assets/chocolate-sauce.jpg', 5, 'Bottles')`, [ord1, matIds['MAT-001']]);
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Belgian Waffle Premix', '/assets/premix.jpg', 5, 'Kilograms')`, [ord1, matIds['MAT-004']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 01', 'Submitted via Waffle HQ')`, [ord1]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Order Placed', 'Approved', 'Main Admin', 'Approved for dispatch')`, [ord1]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Approved', 'Preparing', 'Main Admin', 'Packing crates in warehouse')`, [ord1]);
+  // Sample orders. Each one is replayed step by step so that order times, stock levels and the ledger all agree.
+  type Step = [status: string, when: string, by: 'HQ' | 'BRANCH', note?: string];
+  const seedOrder = (
+    num: number,
+    code: string,
+    notes: string,
+    lines: Array<[sku: string, qty: number]>,
+    steps: Step[]
+  ) => {
+    const branchName = branches.find((b) => b.code === code)!.name;
+    const orderNumber = `WW-ORD-${String(num).padStart(4, '0')}`;
+    const orderId = dbQuery.run(
+      `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, created_at)
+       VALUES (?, ?, ?, 'Order Placed', ?, ?, datetime('now', ?))`,
+      [orderNumber, branchIds[code], branchName, notes, `SEED-ORD-${num}`, steps[0][1]]
+    ).lastInsertRowid;
+    for (const [sku, qty] of lines) {
+      const m = mats.find((x) => x.sku === sku)!;
+      dbQuery.run(
+        `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, ?, ?, ?, ?)`,
+        [orderId, matIds[sku], m.name, m.img, qty, m.unit]
+      );
+    }
+    steps.forEach(([status, when, by, note], i) => {
+      const actor = by === 'HQ' ? 'Main Admin' : branchName;
+      dbQuery.run(
+        `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes, created_at) VALUES (?, ?, ?, ?, ?, datetime('now', ?))`,
+        [orderId, i ? steps[i - 1][0] : null, status, actor, note || '', when]
+      );
+      const column: Record<string, string> = {
+        Approved: 'approved_at',
+        Preparing: 'preparing_at',
+        Dispatched: 'dispatched_at',
+        Delivered: 'delivered_at',
+      };
+      if (column[status]) {
+        dbQuery.run(`UPDATE hq_orders SET status = ?, ${column[status]} = datetime('now', ?) WHERE id = ?`, [status, when, orderId]);
+      }
+      if (status === 'Delivered') dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
+      for (const [sku, qty] of lines) {
+        const ref = { orderId, branchId: branchIds[code], actor };
+        if (status === 'Order Placed') moveStock(sku, 'Stock reserved', 0, qty, when, `Reserved for ${orderNumber}`, ref);
+        if (status === 'Dispatched') moveStock(sku, 'Stock dispatched', -qty, -qty, when, `Dispatched ${orderNumber}`, ref);
+      }
+    });
+    return orderId;
+  };
 
-  const ord2 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key)
-     VALUES ('WW-ORD-0002', ?, 'Waffle & Whisk — Cart 02', 'Order Placed', 'Need chilled milk and boxes before 4 PM', 'SEED-ORD-2')`,
-    [branchIds['WW-002']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Fresh Whole Milk', '/assets/milk.jpg', 4, 'Litres')`, [ord2, matIds['MAT-006']]);
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Waffle Packaging Boxes', '/assets/waffle-packaging.svg', 2, 'Boxes')`, [ord2, matIds['MAT-013']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 02', 'Submitted via Waffle HQ')`, [ord2]);
-
-  const ord3 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at, dispatched_at)
-     VALUES ('WW-ORD-0003', ?, 'Waffle & Whisk — Cart 03', 'Dispatched', 'Afternoon van delivery', 'SEED-ORD-3', datetime('now', '-5 hours'), datetime('now', '-4 hours'), datetime('now', '-40 minutes'))`,
-    [branchIds['WW-003']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Pure Amber Maple Syrup', '/assets/maple-syrup.svg', 2, 'Litres')`, [ord3, matIds['MAT-011']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 03', 'Submitted via Waffle HQ')`, [ord3]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Preparing', 'Dispatched', 'Main Admin', 'Out for delivery')`, [ord3]);
-
-  const ord4 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at, dispatched_at, delivered_at, delivered_by_name)
-     VALUES ('WW-ORD-0004', ?, 'Waffle & Whisk — Cart 04', 'Delivered', 'Weekend prep', 'SEED-ORD-4', datetime('now', '-1 day'), datetime('now', '-23 hours'), datetime('now', '-22 hours'), datetime('now', '-20 hours'), 'Waffle & Whisk — Cart 04')`,
-    [branchIds['WW-004']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Beverage Paper Cups', '/assets/paper-cups.svg', 4, 'Packets')`, [ord4, matIds['MAT-014']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 04', 'Submitted via Waffle HQ')`, [ord4]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Dispatched', 'Delivered', 'Waffle & Whisk — Cart 04', 'Confirmed receipt')`, [ord4]);
+  seedOrder(1, 'WW-004', 'Weekend prep', [['MAT-014', 4]], [
+    ['Order Placed', '-26 hours', 'BRANCH'],
+    ['Approved', '-24 hours', 'HQ'],
+    ['Preparing', '-23 hours', 'HQ'],
+    ['Dispatched', '-22 hours', 'HQ'],
+    ['Delivered', '-20 hours', 'BRANCH'],
+  ]);
+  const ord3 = seedOrder(2, 'WW-003', 'Afternoon van delivery', [['MAT-011', 2]], [
+    ['Order Placed', '-6 hours', 'BRANCH'],
+    ['Approved', '-5 hours', 'HQ'],
+    ['Preparing', '-4 hours', 'HQ'],
+    ['Dispatched', '-40 minutes', 'HQ', 'Out for delivery'],
+  ]);
+  seedOrder(3, 'WW-001', 'Morning rush replenishment', [['MAT-001', 5], ['MAT-004', 5]], [
+    ['Order Placed', '-3 hours', 'BRANCH'],
+    ['Approved', '-2 hours', 'HQ'],
+    ['Preparing', '-1 hours', 'HQ', 'Packing crates in warehouse'],
+  ]);
+  const ord2 = seedOrder(4, 'WW-002', 'Need chilled milk and boxes before 4 PM', [['MAT-006', 4], ['MAT-013', 2]], [
+    ['Order Placed', '-25 minutes', 'BRANCH'],
+  ]);
 
   // Seed Notifications
   dbQuery.run(
-    `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message) VALUES ('ADMIN', 'ORDER_NEW', ?, 'New order WW-ORD-0002', 'Waffle & Whisk — Cart 02 ordered Fresh Whole Milk (4 Litres) and Waffle Packaging Boxes (2 Boxes).')`,
+    `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message) VALUES ('ADMIN', 'ORDER_NEW', ?, 'New order WW-ORD-0004', 'Waffle & Whisk — Cart 02 ordered Fresh Whole Milk (4 Litres) and Waffle Packaging Boxes (2 Boxes).')`,
     [ord2]
   );
   dbQuery.run(
@@ -1277,7 +1338,7 @@ function seedHqData() {
     [matIds['MAT-010']]
   );
   dbQuery.run(
-    `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message) VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, 'WW-ORD-0003 is on the way!', 'Your order has been dispatched from the central warehouse.')`,
+    `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message) VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, 'WW-ORD-0002 is on the way', 'Your order has been dispatched from the central warehouse.')`,
     [branchIds['WW-003'], ord3]
   );
 

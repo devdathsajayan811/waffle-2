@@ -10,7 +10,8 @@
     "build": "tsc && vite build",
     "start": "tsx server/index.ts",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",

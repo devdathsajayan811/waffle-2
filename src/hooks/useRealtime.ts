@@ -1,111 +1,171 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { getAuthToken } from '@/services/api';
 
 type SyncListener = (eventName: string, data: any) => void;
 
-export function useRealtime(onEvent: SyncListener, deps: any[] = []) {
-  const [connected, setConnected] = useState<boolean>(navigator.onLine);
+/** The server sends a heartbeat every 15 s. A proxy can hold a dead stream open, so silence means it is lost. */
+const SILENCE_LIMIT = 45000;
+
+const EVENTS = ['inventory:updated', 'order:updated', 'notification:created', 'branch:updated'];
+
+/**
+ * One live connection per browser tab, shared by every component. (Browsers allow only six connections per
+ * server, so one per component would freeze the app once a second tab was opened.)
+ */
+const listeners = new Set<SyncListener>();
+const statusListeners = new Set<() => void>();
+let connected = true; // assume the best until the first attempt answers, so pages don't flash "offline"
+let stop: (() => void) | null = null;
+let activeToken: string | null = null;
+
+function emit(name: string, data: any = {}) {
+  for (const listener of [...listeners]) listener(name, data);
+}
+
+function setConnected(next: boolean) {
+  if (connected === next) return;
+  connected = next;
+  statusListeners.forEach((l) => l());
+}
+
+function start(token: string): () => void {
+  let es: EventSource | null = null;
+  let closed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let polling = false;
+  let hasConnectedOnce = false;
+  let lastSync = Date.now();
+  let lastHeard = Date.now();
+
+  const revalidate = () => {
+    lastSync = Date.now();
+    emit('focus:revalidate');
+  };
+
+  const checkHealth = async () => {
+    try {
+      const res = await fetch('/api/health');
+      if (!res.ok) throw new Error();
+      polling = (await res.json())?.realtime === 'polling';
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const connect = async () => {
+    const reachable = await checkHealth();
+    if (closed) return;
+    if (!reachable) {
+      setConnected(false);
+      retryTimer = setTimeout(connect, 4000);
+      return;
+    }
+    if (polling) {
+      setConnected(true);
+      if (hasConnectedOnce) revalidate();
+      hasConnectedOnce = true;
+      return;
+    }
+
+    lastHeard = Date.now();
+    es = new EventSource(`/api/hq/events?token=${encodeURIComponent(token)}`);
+    es.addEventListener('heartbeat', () => (lastHeard = Date.now()));
+    es.addEventListener('connected', () => {
+      setConnected(true);
+      // Catch up on anything missed while disconnected
+      if (hasConnectedOnce) revalidate();
+      hasConnectedOnce = true;
+    });
+    for (const name of EVENTS) {
+      es.addEventListener(name, (e) => {
+        lastHeard = Date.now();
+        try {
+          emit(name, JSON.parse((e as MessageEvent).data));
+        } catch {
+          emit(name);
+        }
+      });
+    }
+    es.onerror = dropped;
+  };
+
+  const dropped = () => {
+    es?.close();
+    es = null;
+    if (closed) return;
+    setConnected(false);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, 4000);
+  };
+
+  connect();
+
+  // Without a live stream, polling is the only source of updates; with one it is just a safety net
+  const pollTimer = setInterval(async () => {
+    if (es && Date.now() - lastHeard > SILENCE_LIMIT) return dropped();
+    if (document.visibilityState !== 'visible') return;
+    if (Date.now() - lastSync < (polling ? 5000 : 60000)) return;
+    if (!polling) return revalidate();
+    const ok = await checkHealth();
+    if (closed) return;
+    setConnected(ok);
+    if (ok) revalidate();
+  }, 5000);
+
+  const onVisible = () => document.visibilityState === 'visible' && revalidate();
+  const onOffline = () => setConnected(false);
+  const onOnline = () => {
+    es?.close();
+    clearTimeout(retryTimer);
+    connect();
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('online', onOnline);
+  window.addEventListener('offline', onOffline);
+
+  return () => {
+    closed = true;
+    clearTimeout(retryTimer);
+    clearInterval(pollTimer);
+    es?.close();
+    setConnected(true);
+    document.removeEventListener('visibilitychange', onVisible);
+    window.removeEventListener('online', onOnline);
+    window.removeEventListener('offline', onOffline);
+  };
+}
+
+/** Open, replace or close the shared connection to match who is signed in and whether anyone is listening. */
+function syncConnection() {
+  const token = listeners.size ? getAuthToken() : null;
+  if (token === activeToken) return;
+  stop?.();
+  stop = token ? start(token) : null;
+  activeToken = token;
+}
+
+const subscribeStatus = (l: () => void) => {
+  statusListeners.add(l);
+  return () => statusListeners.delete(l);
+};
+
+/** Pass `enabled: false` where the caller has nothing to listen for (e.g. signed out). */
+export function useRealtime(onEvent: SyncListener, enabled = true) {
   const callbackRef = useRef(onEvent);
   callbackRef.current = onEvent;
 
   useEffect(() => {
-    const token = getAuthToken();
-    if (!token) return;
-
-    let es: EventSource | null = null;
-    let closed = false;
-    let retryTimer: any = null;
-    let pollTimer: any = null;
-    let hasConnectedOnce = false;
-
-    const connectSSE = () => {
-      if (closed) return;
-      es = new EventSource(`/api/hq/events?token=${encodeURIComponent(token)}`);
-
-      es.addEventListener('connected', () => {
-        setConnected(true);
-        if (hasConnectedOnce) {
-          callbackRef.current('focus:revalidate', {});
-        }
-        hasConnectedOnce = true;
-      });
-
-      const forward = (evtName: string) => (e: MessageEvent) => {
-        try {
-          callbackRef.current(evtName, JSON.parse(e.data));
-        } catch {
-          callbackRef.current(evtName, {});
-        }
-      };
-
-      es.addEventListener('inventory:updated', forward('inventory:updated'));
-      es.addEventListener('order:updated', forward('order:updated'));
-      es.addEventListener('notification:created', forward('notification:created'));
-      es.addEventListener('branch:updated', forward('branch:updated'));
-
-      es.onerror = () => {
-        setConnected(navigator.onLine);
-        es?.close();
-        if (!closed) {
-          retryTimer = setTimeout(connectSSE, 5000);
-        }
-      };
-    };
-
-    const startSync = async () => {
-      let mode: 'sse' | 'polling' = 'sse';
-      try {
-        const res = await fetch('/api/health');
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.realtime === 'polling') mode = 'polling';
-        }
-      } catch {
-        // Fallback cleanly to SSE/polling
-      }
-      if (closed) return;
-
-      if (mode === 'sse') {
-        connectSSE();
-      } else {
-        setConnected(navigator.onLine);
-      }
-
-      const intervalMs = mode === 'polling' ? 5000 : 12000;
-      pollTimer = setInterval(() => {
-        if (document.visibilityState === 'visible' && navigator.onLine) {
-          callbackRef.current('focus:revalidate', {});
-        }
-      }, intervalMs);
-    };
-
-    startSync();
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        callbackRef.current('focus:revalidate', {});
-      }
-    };
-    const handleOnline = () => {
-      setConnected(true);
-      callbackRef.current('focus:revalidate', {});
-    };
-    const handleOffline = () => setConnected(false);
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
+    if (!enabled) return;
+    const listener: SyncListener = (name, data) => callbackRef.current(name, data);
+    listeners.add(listener);
+    syncConnection();
     return () => {
-      closed = true;
-      clearTimeout(retryTimer);
-      clearInterval(pollTimer);
-      es?.close();
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
+      listeners.delete(listener);
+      // Wait a tick: moving between pages unsubscribes one and immediately subscribes the next
+      setTimeout(syncConnection, 0);
     };
-  }, deps);
+  }, [enabled]);
 
-  return { connected };
+  return { connected: useSyncExternalStore(subscribeStatus, () => connected) };
 }

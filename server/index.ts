@@ -40,16 +40,18 @@ const uploadsPath = process.env.VERCEL ? '/tmp/uploads' : path.resolve(serverDir
 app.use('/uploads', express.static(uploadsPath));
 
 let dbInitPromise: Promise<void> | null = null;
+function ensureDb(): Promise<void> {
+  dbInitPromise ??= initDb().catch((err) => {
+    console.error('Database init error:', err);
+    dbInitPromise = null;
+    throw err;
+  });
+  return dbInitPromise;
+}
+
 app.use(async (_req, res, next) => {
-  if (!dbInitPromise) {
-    dbInitPromise = initDb().catch((err) => {
-      console.error('Database init error:', err);
-      dbInitPromise = null;
-      throw err;
-    });
-  }
   try {
-    await dbInitPromise;
+    await ensureDb();
     next();
   } catch (err: any) {
     res.status(500).json({ error: `Database initialization failed: ${err?.message || err}` });
@@ -74,11 +76,11 @@ app.get('/api/hq/events', authenticateToken, (req: AuthenticatedRequest, res) =>
 
   const heartbeat = setInterval(() => {
     try {
-      res.write(`: heartbeat\n\n`);
+      res.write('event: heartbeat\ndata: {}\n\n');
     } catch {
       clearInterval(heartbeat);
     }
-  }, 25000);
+  }, 15000);
 
   req.on('close', () => {
     clearInterval(heartbeat);
@@ -130,8 +132,8 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   });
 });
 
-if (!process.env.VERCEL && !process.env.VITEST) {
-  initDb()
+if (!process.env.VERCEL && process.env.NODE_ENV !== 'test') {
+  ensureDb()
     .then(() => {
       app.listen(PORT, () => {
         console.log(`Waffle HQ Server running on http://localhost:${PORT}`);

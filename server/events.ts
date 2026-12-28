@@ -23,6 +23,7 @@ export function removeSSEClient(client: SSEClient) {
 export function broadcastEvent(
   eventType: 'inventory:updated' | 'order:updated' | 'notification:created' | 'branch:updated',
   payload: any,
+  /** branchId: that branch plus every admin. role: only that role. */
   target?: { role?: 'ADMIN' | 'BRANCH'; branchId?: number | null }
 ) {
   const data = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;

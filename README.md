@@ -36,6 +36,40 @@ Waffle HQ is an internal raw-material ordering and shared central inventory web 
    - Backend only: `npm run server`
    - Frontend only: `npm run client`
 
+5. **Run the API tests** (they use a temporary database, never `waffle_wisk.db`):
+   ```bash
+   npm test
+   ```
+
+### Environment variables
+
+| Name | Purpose |
+| :--- | :--- |
+| `JWT_SECRET` | Signs login tokens. **Set this on any deployed server**; without it a default from the source code is used. |
+| `WAFFLE_DB_PATH` | Where the SQLite file is kept. Default: `waffle_wisk.db` in the project folder. |
+| `PORT` | API port. Default: `5000`. |
+
+**Deploying on Vercel:** the SQLite file lives in temporary storage there, separately for each server instance, so orders and stock can disappear or differ between users. Use a hosted database, or a host with a persistent disk, before relying on it.
+
+---
+
+## Order Lifecycle
+
+The rules live in `shared/rules.ts` and are used by both the server and the screens.
+
+`Order Placed → Approved → Preparing → Dispatched → Delivered`
+
+| Change | Who | Effect on stock |
+| :--- | :--- | :--- |
+| Order Placed | Branch | Reserves the items |
+| Approved, Preparing | Admin | None |
+| Dispatched | Admin | Takes the items off the shelf and out of the reservation |
+| Delivered | Branch (or Admin) | None |
+| Cancelled | Branch, any time before dispatch | Releases the reservation |
+| Rejected (reason required) | Admin, any time before dispatch | Releases the reservation |
+
+Steps can't be skipped or undone. Bottles, boxes, packets and pieces are whole numbers only, and orders must be a multiple of the ingredient's order step.
+
 ---
 
 ## Database Schema, Migrations & Real-Time Inventory Model
@@ -76,4 +110,5 @@ Use the unified login screen (`POST /api/auth/login` auto-detects role and redir
 ## Asset & Component Notes
 
 - **Brand Logo & Illustrations:** Stored locally in `public/assets/` (`public/waffle_logo.png` and `public/assets/waffle-logo.png` serve as the Waffle & Whisk emblem; replace those files directly if swapping in a master vector/PNG logo).
-- **Supplied Tracker Components:** `src/components/ui/tracker-card.tsx` (`PackageTrackerCard`, using `qrCodeValue` with local `QRCodeSVG` and `.conveyor-bg`) and `src/components/ui/order-status-tracker.tsx` (`OrderStatusTracker`, multi-item without retail pricing) are integrated across Branch Home, My Orders, Order Tracking, and Admin Orders.
+- **Supplied Tracker Components:** `src/components/ui/order-status-tracker.tsx` (`OrderStatusTracker`, status and five-step progress) and `src/components/ui/tracker-card.tsx` (`PackageTrackerCard`, the parcel label with a local `QRCodeSVG` and `.conveyor-bg`) are used on the branch order tracking page.
+- **Shared UI:** `src/components/shared.tsx` holds the pieces used on most screens (stock meter, quantity stepper, order progress, notices, toasts and confirmations).

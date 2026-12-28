@@ -2,67 +2,61 @@ import { Router, Response } from 'express';
 import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
 import { broadcastEvent } from '../events.js';
+import { HttpError, sendError, text } from '../http.js';
+import { CATEGORIES, UNITS, isCountedUnit, orderableQuantity, roundQty, stockStatus } from '../../shared/rules.js';
 
 const router = Router();
+
+const MATERIAL_SELECT = `
+  SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ci.updated_at as stock_updated_at
+  FROM hq_materials m
+  JOIN central_inventory ci ON ci.material_id = m.id
+`;
+
+/** Shape a row for the API. Branches never see cost, physical or reserved figures. */
+export function presentMaterial(row: any, isAdmin: boolean) {
+  const { internal_cost, physical_quantity, reserved_quantity, stock_updated_at, created_at, ...rest } = row;
+  const available = Math.max(0, roundQty(Number(physical_quantity) - Number(reserved_quantity)));
+  return {
+    ...rest,
+    updated_at: stock_updated_at,
+    available_quantity: available,
+    orderable_quantity: orderableQuantity(available, Number(row.quantity_increment)),
+    stock_status: stockStatus(available, Number(row.low_stock_threshold), Number(row.quantity_increment)),
+    ...(isAdmin && {
+      internal_cost: Number(internal_cost || 0),
+      physical_quantity: Number(physical_quantity),
+      reserved_quantity: Number(reserved_quantity),
+    }),
+  };
+}
+
+const loadMaterial = (id: number) => presentMaterial(dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [id]), true);
 
 // GET shared central inventory (Role-filtered: BRANCH never sees internal_cost)
 router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { category, search, available_only, sort } = req.query;
   const isAdmin = req.user!.role === 'ADMIN';
 
-  let sql = `
-    SELECT m.id, m.sku, m.name, m.category, m.description, m.image_path, m.unit,
-           m.quantity_increment, m.low_stock_threshold, m.is_active,
-           ${isAdmin ? 'm.internal_cost,' : ''}
-           ci.physical_quantity, ci.reserved_quantity,
-           ROUND(ci.physical_quantity - ci.reserved_quantity, 4) as available_quantity,
-           ci.updated_at
-    FROM hq_materials m
-    JOIN central_inventory ci ON ci.material_id = m.id
-    WHERE 1=1
-  `;
+  let sql = `${MATERIAL_SELECT} WHERE 1=1`;
   const params: any[] = [];
 
-  if (!isAdmin) {
-    sql += ` AND m.is_active = 1`;
-  }
-
+  if (!isAdmin) sql += ` AND m.is_active = 1`;
   if (category && category !== 'all') {
     sql += ` AND m.category = ?`;
-    params.push(category);
+    params.push(String(category));
   }
-
-  if (available_only === 'true') {
-    sql += ` AND ROUND(ci.physical_quantity - ci.reserved_quantity, 4) > 0`;
-  }
-
-  if (search && typeof search === 'string' && search.trim()) {
+  if (typeof search === 'string' && search.trim()) {
     sql += ` AND (m.name LIKE ? OR m.sku LIKE ? OR m.category LIKE ?)`;
     const term = `%${search.trim()}%`;
     params.push(term, term, term);
   }
+  sql += ` ORDER BY m.name COLLATE NOCASE ASC`;
 
-  if (sort === 'low_first') {
-    sql += ` ORDER BY available_quantity ASC, m.name ASC`;
-  } else if (sort === 'high_first') {
-    sql += ` ORDER BY available_quantity DESC, m.name ASC`;
-  } else {
-    sql += ` ORDER BY m.name ASC`;
-  }
-
-  const rows = dbQuery.all(sql, params).map((r) => {
-    const avail = Number(r.available_quantity || 0);
-    const min = Number(r.low_stock_threshold || 0);
-    const stock_status = avail <= 0 ? 'Out of Stock' : avail <= min ? 'Low Stock' : 'Available';
-    return {
-      ...r,
-      physical_quantity: isAdmin ? Number(r.physical_quantity) : undefined,
-      reserved_quantity: isAdmin ? Number(r.reserved_quantity) : undefined,
-      available_quantity: Math.max(0, avail),
-      stock_status,
-    };
-  });
-
+  let rows = dbQuery.all(sql, params).map((r) => presentMaterial(r, isAdmin));
+  if (available_only === 'true') rows = rows.filter((r) => r.orderable_quantity > 0);
+  if (sort === 'low_first') rows.sort((a, b) => a.available_quantity - b.available_quantity);
+  if (sort === 'high_first') rows.sort((a, b) => b.available_quantity - a.available_quantity);
   return res.json(rows);
 });
 
@@ -83,224 +77,191 @@ router.get('/movements', authenticateToken, requireRole('ADMIN'), (req: Authenti
 
   if (type && type !== 'all') {
     sql += ` AND sm.transaction_type = ?`;
-    params.push(type);
+    params.push(String(type));
   }
   if (material_id && material_id !== 'all') {
     sql += ` AND sm.material_id = ?`;
     params.push(Number(material_id));
   }
-  if (search && typeof search === 'string' && search.trim()) {
-    sql += ` AND (m.name LIKE ? OR m.sku LIKE ? OR o.order_number LIKE ? OR b.name LIKE ?)`;
+  if (typeof search === 'string' && search.trim()) {
+    sql += ` AND (m.name LIKE ? OR m.sku LIKE ? OR o.order_number LIKE ? OR b.name LIKE ? OR b.branch_code LIKE ?)`;
     const t = `%${search.trim()}%`;
-    params.push(t, t, t, t);
+    params.push(t, t, t, t, t);
   }
 
-  sql += ` ORDER BY sm.id DESC LIMIT 200`;
+  sql += ` ORDER BY sm.created_at DESC, sm.id DESC LIMIT 500`;
   return res.json(dbQuery.all(sql, params));
 });
 
+function readNumber(value: unknown, label: string, opts: { min: number; exclusive?: boolean }): number {
+  const n = typeof value === 'string' && !value.trim() ? NaN : Number(value);
+  if (!Number.isFinite(n) || n < opts.min || (opts.exclusive && n <= opts.min)) {
+    throw new HttpError(400, `${label} must be a number ${opts.exclusive ? 'greater than' : 'of at least'} ${opts.min}.`);
+  }
+  return roundQty(n);
+}
+
+function requireWhole(qty: number, unit: string, label: string) {
+  if (isCountedUnit(unit) && !Number.isInteger(qty)) {
+    throw new HttpError(400, `${label} must be a whole number, because this material is counted in ${unit.toLowerCase()}.`);
+  }
+}
+
+/** Validate create/edit input. On edit, anything not supplied keeps its existing value. */
+function readMaterial(body: any, existing?: any) {
+  const pick = (key: string, fallback: unknown) => (body[key] !== undefined ? body[key] : existing ? existing[key] : fallback);
+  const name = text(pick('name', ''));
+  const category = text(pick('category', ''));
+  const unit = text(pick('unit', ''));
+
+  if (!name) throw new HttpError(400, 'Ingredient name is required.');
+  // An existing material may carry an older category or unit; only new values are restricted
+  if (category !== existing?.category && !(CATEGORIES as readonly string[]).includes(category)) {
+    throw new HttpError(400, 'Please choose a valid category.');
+  }
+  if (unit !== existing?.unit && !(UNITS as readonly string[]).includes(unit)) {
+    throw new HttpError(400, 'Please choose a valid measurement unit.');
+  }
+
+  const step = readNumber(pick('quantity_increment', 1), 'Order step', { min: 0, exclusive: true });
+  requireWhole(step, unit, 'Order step');
+
+  return {
+    name,
+    category,
+    unit,
+    step,
+    description: text(pick('description', '')),
+    image: text(pick('image_path', '')) || '/assets/premix.jpg',
+    threshold: readNumber(pick('low_stock_threshold', 5), 'Low-stock threshold', { min: 0 }),
+    cost: readNumber(pick('internal_cost', 0) ?? 0, 'Internal cost', { min: 0 }),
+  };
+}
+
+function nextSku(): string {
+  let n = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as m FROM hq_materials`)?.m || 0) + 1;
+  while (dbQuery.get(`SELECT id FROM hq_materials WHERE sku = ?`, [`MAT-${String(n).padStart(3, '0')}`])) n++;
+  return `MAT-${String(n).padStart(3, '0')}`;
+}
+
+/** Change physical stock and write the matching ledger row. */
+function changePhysical(matId: number, delta: number, type: 'Stock added' | 'Stock adjusted', actor: string, reason: string) {
+  const mat = dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [matId]);
+  if (!mat) throw new HttpError(404, 'Material not found');
+  requireWhole(delta, mat.unit, 'Quantity');
+
+  const prevPhys = Number(mat.physical_quantity);
+  const reserved = Number(mat.reserved_quantity);
+  const nextPhys = roundQty(prevPhys + delta);
+
+  if (nextPhys < 0) {
+    throw new HttpError(409, `You can't remove more than the ${prevPhys} ${mat.unit} in the warehouse.`);
+  }
+  if (nextPhys < reserved) {
+    throw new HttpError(
+      409,
+      `${reserved} ${mat.unit} are reserved for open orders, so stock can't go below that. Reject an order first to free some up.`
+    );
+  }
+
+  dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`, [nextPhys, matId]);
+  dbQuery.run(
+    `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
+     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    [matId, type, delta, prevPhys, nextPhys, reserved, reserved, actor, reason]
+  );
+  return loadMaterial(matId);
+}
+
 // POST create new raw material (Admin Only)
 router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
-  const {
-    name,
-    sku,
-    category,
-    image_path,
-    description,
-    unit,
-    quantity_increment,
-    initial_stock,
-    low_stock_threshold,
-    internal_cost,
-  } = req.body;
+  try {
+    const m = readMaterial(req.body);
+    const initial = readNumber(req.body.initial_stock ?? 0, 'Initial stock', { min: 0 });
+    requireWhole(initial, m.unit, 'Initial stock');
 
-  if (!name || !category || !unit) {
-    return res.status(400).json({ error: 'Ingredient name, category, and measurement unit are required' });
+    const created = dbQuery.transaction(() => {
+      const sku = text(req.body.sku).toUpperCase() || nextSku();
+      if (dbQuery.get(`SELECT id FROM hq_materials WHERE UPPER(sku) = ?`, [sku])) {
+        throw new HttpError(409, `Material ID ${sku} is already in use.`);
+      }
+      const matId = dbQuery.run(
+        `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sku, m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost]
+      ).lastInsertRowid;
+      dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [matId]);
+      return initial > 0
+        ? changePhysical(matId, initial, 'Stock added', req.user!.name, 'Initial material stock')
+        : loadMaterial(matId);
+    });
+
+    broadcastEvent('inventory:updated', { material_id: created.id, action: 'created' });
+    return res.status(201).json(created);
+  } catch (err) {
+    return sendError(res, err, 'Failed to create material');
   }
-
-  const genSku = sku?.trim() || `MAT-${String(Date.now()).slice(-3)}`;
-  if (dbQuery.get(`SELECT id FROM hq_materials WHERE sku = ?`, [genSku])) {
-    return res.status(400).json({ error: 'Material ID / SKU already exists' });
-  }
-
-  const initQty = Math.max(0, Number(initial_stock || 0));
-
-  const created = dbQuery.transaction(() => {
-    const mRes = dbQuery.run(
-      `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        genSku,
-        name.trim(),
-        category,
-        description || '',
-        image_path || '/assets/premix.jpg',
-        unit,
-        Number(quantity_increment || 1),
-        Number(low_stock_threshold ?? 5),
-        Number(internal_cost || 0),
-      ]
-    );
-    const matId = mRes.lastInsertRowid;
-
-    dbQuery.run(
-      `INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, ?, 0)`,
-      [matId, initQty]
-    );
-
-    if (initQty > 0) {
-      dbQuery.run(
-        `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
-         VALUES (?, 'Stock added', ?, 0, 0, ?, 0, 0, ?, 'Initial material stock')`,
-        [matId, initQty, initQty, req.user!.name]
-      );
-    }
-
-    return dbQuery.get(
-      `SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ROUND(ci.physical_quantity - ci.reserved_quantity, 4) as available_quantity
-       FROM hq_materials m JOIN central_inventory ci ON ci.material_id = m.id WHERE m.id = ?`,
-      [matId]
-    );
-  });
-
-  broadcastEvent('inventory:updated', { material_id: created.id, action: 'created' });
-  return res.status(201).json(created);
 });
 
-// PUT edit raw material (Admin Only)
+// PUT edit or archive/restore a raw material (Admin Only)
 router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const matId = Number(req.params.id);
-  const existing = dbQuery.get(`SELECT * FROM hq_materials WHERE id = ?`, [matId]);
-  if (!existing) return res.status(404).json({ error: 'Material not found' });
+  try {
+    const updated = dbQuery.transaction(() => {
+      const existing = dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [matId]);
+      if (!existing) throw new HttpError(404, 'Material not found');
+      const m = readMaterial(req.body, existing);
 
-  const { name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost, is_active } = req.body;
+      // Relabelling "10 Bottles" as "10 Kilograms" would silently falsify the stock count
+      if (m.unit !== existing.unit && (Number(existing.physical_quantity) > 0 || Number(existing.reserved_quantity) > 0)) {
+        throw new HttpError(409, `The unit can't change while there is stock. Adjust stock to 0 ${existing.unit} first.`);
+      }
 
-  dbQuery.run(
-    `UPDATE hq_materials
-     SET name = ?, category = ?, description = ?, image_path = ?, unit = ?, quantity_increment = ?, low_stock_threshold = ?, internal_cost = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-    [
-      name ? name.trim() : existing.name,
-      category || existing.category,
-      description !== undefined ? description : existing.description,
-      image_path || existing.image_path,
-      unit || existing.unit,
-      quantity_increment !== undefined ? Number(quantity_increment) : existing.quantity_increment,
-      low_stock_threshold !== undefined ? Number(low_stock_threshold) : existing.low_stock_threshold,
-      internal_cost !== undefined ? Number(internal_cost) : existing.internal_cost,
-      is_active !== undefined ? (is_active ? 1 : 0) : existing.is_active,
-      matId,
-    ]
-  );
-
-  const updated = dbQuery.get(
-    `SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ROUND(ci.physical_quantity - ci.reserved_quantity, 4) as available_quantity
-     FROM hq_materials m JOIN central_inventory ci ON ci.material_id = m.id WHERE m.id = ?`,
-    [matId]
-  );
-  broadcastEvent('inventory:updated', { material_id: matId, action: 'updated' });
-  return res.json(updated);
+      const isActive = req.body.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
+      dbQuery.run(
+        `UPDATE hq_materials
+         SET name = ?, category = ?, description = ?, image_path = ?, unit = ?, quantity_increment = ?, low_stock_threshold = ?, internal_cost = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost, isActive, matId]
+      );
+      return loadMaterial(matId);
+    });
+    broadcastEvent('inventory:updated', { material_id: matId, action: 'updated' });
+    return res.json(updated);
+  } catch (err) {
+    return sendError(res, err, 'Failed to update material');
+  }
 });
 
 // POST Add Stock to Central Warehouse (Admin Only)
 router.post('/:id/add-stock', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const matId = Number(req.params.id);
-  const qtyToAdd = Number(req.body.quantity);
-  const notes = (req.body.notes || '').trim();
-
-  if (isNaN(qtyToAdd) || qtyToAdd <= 0) {
-    return res.status(400).json({ error: 'Quantity to add must be greater than zero' });
-  }
-
   try {
-    const updated = dbQuery.transaction(() => {
-      const mat = dbQuery.get(`SELECT * FROM hq_materials WHERE id = ?`, [matId]);
-      const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [matId]);
-      if (!mat || !inv) throw new Error('Material not found');
-
-      const prevPhys = Number(inv.physical_quantity);
-      const prevRes = Number(inv.reserved_quantity);
-      const nextPhys = Number((prevPhys + qtyToAdd).toFixed(4));
-
-      dbQuery.run(
-        `UPDATE central_inventory SET physical_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`,
-        [nextPhys, matId]
-      );
-
-      dbQuery.run(
-        `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
-         VALUES (?, 'Stock added', ?, 0, ?, ?, ?, ?, ?, ?)`,
-        [matId, qtyToAdd, prevPhys, nextPhys, prevRes, prevRes, req.user!.name, notes || 'Stock added by Main Admin']
-      );
-
-      return dbQuery.get(
-        `SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ROUND(ci.physical_quantity - ci.reserved_quantity, 4) as available_quantity
-         FROM hq_materials m JOIN central_inventory ci ON ci.material_id = m.id WHERE m.id = ?`,
-        [matId]
-      );
-    });
-
+    const qty = readNumber(req.body.quantity, 'Quantity to add', { min: 0, exclusive: true });
+    const updated = dbQuery.transaction(() =>
+      changePhysical(matId, qty, 'Stock added', req.user!.name, text(req.body.notes) || 'Stock received')
+    );
     broadcastEvent('inventory:updated', { material_id: matId, action: 'stock_added' });
     return res.json(updated);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to add stock' });
+  } catch (err) {
+    return sendError(res, err, 'Failed to add stock');
   }
 });
 
 // POST Adjust Stock with Mandatory Reason (Admin Only, prevents < 0 or < reserved)
 router.post('/:id/adjust', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const matId = Number(req.params.id);
-  const delta = Number(req.body.delta);
-  const reason = (req.body.reason || '').trim();
-
-  if (isNaN(delta) || delta === 0) {
-    return res.status(400).json({ error: 'Non-zero adjustment quantity is required' });
-  }
-  if (!reason) {
-    return res.status(400).json({ error: 'A mandatory reason is required for stock adjustments' });
-  }
-
   try {
-    const updated = dbQuery.transaction(() => {
-      const mat = dbQuery.get(`SELECT * FROM hq_materials WHERE id = ?`, [matId]);
-      const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [matId]);
-      if (!mat || !inv) throw new Error('Material not found');
+    const delta = roundQty(Number(req.body.delta));
+    const reason = text(req.body.reason);
+    if (!Number.isFinite(delta) || delta === 0) throw new HttpError(400, 'Enter how much the count changes by.');
+    if (!reason) throw new HttpError(400, 'A reason is required for stock adjustments.');
 
-      const prevPhys = Number(inv.physical_quantity);
-      const prevRes = Number(inv.reserved_quantity);
-      const nextPhys = Number((prevPhys + delta).toFixed(4));
-
-      if (nextPhys < 0) {
-        throw new Error('Adjustment denied: physical stock cannot become negative.');
-      }
-      if (nextPhys < prevRes) {
-        throw new Error(
-          `Adjustment denied: ${prevRes} ${mat.unit} are currently reserved for active orders. Cannot reduce physical stock below ${prevRes}.`
-        );
-      }
-
-      dbQuery.run(
-        `UPDATE central_inventory SET physical_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`,
-        [nextPhys, matId]
-      );
-
-      dbQuery.run(
-        `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
-         VALUES (?, 'Stock adjusted', ?, 0, ?, ?, ?, ?, ?, ?)`,
-        [matId, delta, prevPhys, nextPhys, prevRes, prevRes, req.user!.name, reason]
-      );
-
-      return dbQuery.get(
-        `SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ROUND(ci.physical_quantity - ci.reserved_quantity, 4) as available_quantity
-         FROM hq_materials m JOIN central_inventory ci ON ci.material_id = m.id WHERE m.id = ?`,
-        [matId]
-      );
-    });
-
+    const updated = dbQuery.transaction(() => changePhysical(matId, delta, 'Stock adjusted', req.user!.name, reason));
     broadcastEvent('inventory:updated', { material_id: matId, action: 'stock_adjusted' });
     return res.json(updated);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Stock adjustment failed' });
+  } catch (err) {
+    return sendError(res, err, 'Stock adjustment failed');
   }
 });
 

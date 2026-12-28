@@ -1,600 +1,441 @@
-import React, { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { LayoutGrid, Table2, Plus, Search, Edit3, SlidersHorizontal } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Plus } from 'lucide-react';
 import { api } from '@/services/api';
 import { HqMaterial } from '@/types';
 import { useRealtime } from '@/hooks/useRealtime';
 import { BrandIllustration } from '@/components/BrandIllustration';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Sheet } from '@/components/ui/sheet';
 import { Modal } from '@/components/Modal';
+import {
+  EmptyState,
+  FilterTabs,
+  LoadError,
+  Notice,
+  PageHeader,
+  SearchInput,
+  StockBadge,
+  StockLegend,
+  StockMeter,
+  useFeedback,
+} from '@/components/shared';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
-
-const CATEGORIES = [
-  'all',
-  'Waffle ingredients',
-  'Dairy',
-  'Chocolate and spreads',
-  'Toppings',
-  'Syrups',
-  'Fruits',
-  'Packaging',
-  'Other materials',
-];
-
-const UNITS = ['Pieces', 'Bottles', 'Packets', 'Boxes', 'Kilograms', 'Grams', 'Litres', 'Millilitres'];
+import { formatQty } from '@/lib/format';
+import { CATEGORIES, UNITS, isCountedUnit, roundQty } from '../../../shared/rules';
 
 const ASSETS = [
-  { path: '/assets/premix.jpg', label: 'Waffle Premix' },
-  { path: '/assets/flour.jpg', label: 'Flour Bag' },
-  { path: '/assets/chocolate-sauce.jpg', label: 'Chocolate Sauce' },
-  { path: '/assets/white-chocolate-sauce.svg', label: 'White Chocolate Sauce' },
-  { path: '/assets/dark-chocolate-sauce.svg', label: 'Dark Chocolate Sauce' },
-  { path: '/assets/milk.jpg', label: 'Milk Carton' },
-  { path: '/assets/butter.jpg', label: 'Butter Block' },
+  { path: '/assets/premix.jpg', label: 'Waffle premix' },
+  { path: '/assets/flour.jpg', label: 'Flour bag' },
+  { path: '/assets/chocolate-sauce.jpg', label: 'Chocolate sauce' },
+  { path: '/assets/white-chocolate-sauce.svg', label: 'White chocolate sauce' },
+  { path: '/assets/dark-chocolate-sauce.svg', label: 'Dark chocolate sauce' },
+  { path: '/assets/milk.jpg', label: 'Milk carton' },
+  { path: '/assets/butter.jpg', label: 'Butter block' },
   { path: '/assets/eggs.svg', label: 'Eggs' },
-  { path: '/assets/sugar-jar.svg', label: 'Sugar Jar' },
-  { path: '/assets/strawberry-topping.jpg', label: 'Strawberry Topping' },
-  { path: '/assets/maple-syrup.svg', label: 'Maple Syrup' },
-  { path: '/assets/ice-cream.svg', label: 'Ice Cream Tub' },
-  { path: '/assets/waffle-packaging.svg', label: 'Waffle Boxes' },
-  { path: '/assets/paper-cups.svg', label: 'Paper Cups' },
-  { path: '/assets/cutlery.svg', label: 'Disposable Spoons' },
+  { path: '/assets/sugar-jar.svg', label: 'Sugar jar' },
+  { path: '/assets/strawberry-topping.jpg', label: 'Strawberry topping' },
+  { path: '/assets/maple-syrup.svg', label: 'Maple syrup' },
+  { path: '/assets/ice-cream.svg', label: 'Ice cream tub' },
+  { path: '/assets/waffle-packaging.svg', label: 'Waffle boxes' },
+  { path: '/assets/paper-cups.svg', label: 'Paper cups' },
+  { path: '/assets/cutlery.svg', label: 'Disposable spoons' },
   { path: '/assets/napkins.svg', label: 'Napkins' },
 ];
 
+type StockFilter = 'all' | 'attention' | 'archived';
+const EMPTY_FORM = {
+  name: '',
+  sku: '',
+  category: CATEGORIES[0] as string,
+  image_path: ASSETS[0].path,
+  description: '',
+  unit: 'Bottles',
+  quantity_increment: '1',
+  initial_stock: '0',
+  low_stock_threshold: '5',
+  internal_cost: '',
+};
+
 export const AdminInventory: React.FC = () => {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const [materials, setMaterials] = useState<HqMaterial[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [view, setView] = useState<'cards' | 'table'>('cards');
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { toast, confirm } = useFeedback();
+  const [all, setAll] = useState<HqMaterial[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const [filter, setFilter] = useState<StockFilter>('all');
   const [category, setCategory] = useState('all');
-  const [search, setSearch] = useState(searchParams.get('search') || '');
+  const [search, setSearch] = useState('');
 
-  // Add Stock / Adjust Drawer
-  const [drawerMat, setDrawerMat] = useState<HqMaterial | null>(null);
-  const [drawerMode, setDrawerMode] = useState<'add' | 'adjust'>('add');
-  const [qtyInput, setQtyInput] = useState('5');
-  const [notesInput, setNotesInput] = useState('');
-  const [drawerSaving, setDrawerSaving] = useState(false);
-  const [drawerErr, setDrawerErr] = useState<string | null>(null);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  // Stock drawer
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerId, setDrawerId] = useState<number | null>(null);
+  const [mode, setMode] = useState<'add' | 'adjust'>('add');
+  const [qty, setQty] = useState('');
+  const [counted, setCounted] = useState('');
+  const [notes, setNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
-  // Add/Edit Material Modal
-  const [matModalOpen, setMatModalOpen] = useState(false);
-  const [editingMat, setEditingMat] = useState<HqMaterial | null>(null);
-  const [mName, setMName] = useState('');
-  const [mSku, setMSku] = useState('');
-  const [mCat, setMCat] = useState('Waffle ingredients');
-  const [mImg, setMImg] = useState('/assets/premix.jpg');
-  const [mDesc, setMDesc] = useState('');
-  const [mUnit, setMUnit] = useState('Bottles');
-  const [mInc, setMInc] = useState('1');
-  const [mInit, setMInit] = useState('10');
-  const [mThresh, setMThresh] = useState('4');
-  const [mCost, setMCost] = useState('150');
-  const [matSaving, setMatSaving] = useState(false);
+  // Create / edit form
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<HqMaterial | null>(null);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const set = (key: keyof typeof EMPTY_FORM) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+    setForm((f) => ({ ...f, [key]: e.target.value }));
 
-  const loadInventory = async () => {
+  const load = async () => {
     try {
-      const data = await api.hqGetInventory({ category, search });
-      setMaterials(data);
-
-      const addStockId = searchParams.get('addStockId');
-      if (addStockId) {
-        const found = data.find((m) => m.id === Number(addStockId));
-        if (found) {
-          openStockDrawer(found, 'add');
-          setSearchParams({});
-        }
-      }
-      if (searchParams.get('action') === 'new-material') {
-        openNewMaterial();
-        setSearchParams({});
-      } else if (searchParams.get('action') === 'add-stock' && data.length > 0 && !drawerMat) {
-        openStockDrawer(data[0], 'add');
-        setSearchParams({});
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
+      setAll(await api.hqGetInventory());
+      setError(null);
+    } catch (err: any) {
+      setError(err.message);
     }
   };
-
   useEffect(() => {
-    loadInventory();
-  }, [category, search]);
-
+    load();
+  }, []);
   useRealtime((evt) => {
-    if (evt === 'inventory:updated' || evt === 'focus:revalidate') {
-      loadInventory();
-    }
+    if (evt === 'inventory:updated' || evt === 'focus:revalidate') load();
   });
 
-  const openStockDrawer = (mat: HqMaterial, mode: 'add' | 'adjust') => {
-    setDrawerMat(mat);
-    setDrawerMode(mode);
-    setQtyInput(mode === 'add' ? '5' : '-1');
-    setNotesInput('');
-    setDrawerErr(null);
+  const openStock = (id: number | null, nextMode: 'add' | 'adjust' = 'add') => {
+    setDrawerId(id);
+    setMode(nextMode);
+    setQty('');
+    setCounted('');
+    setNotes('');
+    setFormError(null);
+    setDrawerOpen(true);
   };
 
-  const handleConfirmDrawer = async (e: React.FormEvent) => {
+  const openForm = (m: HqMaterial | null) => {
+    setEditing(m);
+    setFormError(null);
+    setForm(
+      m
+        ? {
+            ...EMPTY_FORM,
+            name: m.name,
+            sku: m.sku,
+            category: m.category,
+            image_path: m.image_path,
+            description: m.description || '',
+            unit: m.unit,
+            quantity_increment: String(m.quantity_increment),
+            low_stock_threshold: String(m.low_stock_threshold),
+            internal_cost: m.internal_cost ? String(m.internal_cost) : '',
+          }
+        : EMPTY_FORM
+    );
+    setFormOpen(true);
+  };
+
+  // Links from elsewhere arrive as query parameters, including while this page is already open
+  useEffect(() => {
+    if (![...params.keys()].length) return;
+    const linkedSearch = params.get('search');
+    if (linkedSearch !== null || params.get('stock')) {
+      setSearch(linkedSearch || '');
+      setCategory('all');
+      setFilter(params.get('stock') === 'attention' ? 'attention' : 'all');
+    }
+    if (params.get('addStockId')) openStock(Number(params.get('addStockId')));
+    if (params.get('action') === 'add-stock') openStock(null);
+    if (params.get('action') === 'new-material') openForm(null);
+    setParams({}, { replace: true });
+  }, [params]);
+
+  const active = useMemo(() => (all || []).filter((m) => m.is_active), [all]);
+  const attention = active.filter((m) => m.stock_status !== 'Available');
+  const archived = (all || []).filter((m) => !m.is_active);
+  const q = search.trim().toLowerCase();
+  const visible = (filter === 'all' ? active : filter === 'attention' ? attention : archived).filter(
+    (m) =>
+      (category === 'all' || m.category === category) &&
+      (!q || `${m.name} ${m.sku} ${m.category} ${m.description || ''}`.toLowerCase().includes(q))
+  );
+
+  const material = all?.find((m) => m.id === drawerId) || null;
+  const physical = material?.physical_quantity || 0;
+  const reserved = material?.reserved_quantity || 0;
+  const stepAttr = material && isCountedUnit(material.unit) ? '1' : '0.01';
+  const entered = mode === 'add' ? qty : counted;
+  const delta = entered.trim() === '' ? 0 : mode === 'add' ? Number(qty) : roundQty(Number(counted) - physical);
+  const nextPhysical = roundQty(physical + (Number.isFinite(delta) ? delta : 0));
+
+  const saveStock = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!drawerMat) return;
-    setDrawerErr(null);
-    setDrawerSaving(true);
+    if (!material) return;
+    if (mode === 'adjust' && delta === 0) return setFormError('That matches the current count, so there is nothing to change.');
+    setFormError(null);
+    setSaving(true);
     try {
-      if (drawerMode === 'add') {
-        await api.hqAddStock(drawerMat.id, Number(qtyInput), notesInput);
-        setToastMsg(`Added ${qtyInput} ${drawerMat.unit} of ${drawerMat.name}. Synced to all branches!`);
+      if (mode === 'add') {
+        await api.hqAddStock(material.id, delta, notes);
+        toast(`Added ${formatQty(delta, material.unit)} of ${material.name}.`);
       } else {
-        await api.hqAdjustStock(drawerMat.id, Number(qtyInput), notesInput);
-        setToastMsg(`Adjusted ${drawerMat.name} stock by ${qtyInput} ${drawerMat.unit}.`);
+        await api.hqAdjustStock(material.id, delta, notes);
+        toast(`${material.name} corrected to ${formatQty(nextPhysical, material.unit)}.`);
       }
-      setDrawerMat(null);
-      loadInventory();
-      setTimeout(() => setToastMsg(null), 4000);
+      setDrawerOpen(false);
+      load();
     } catch (err: any) {
-      setDrawerErr(err.message || 'Operation failed');
+      setFormError(err.message);
+      load();
     } finally {
-      setDrawerSaving(false);
+      setSaving(false);
     }
   };
 
-  const openNewMaterial = () => {
-    setEditingMat(null);
-    setMName('');
-    setMSku('');
-    setMCat('Waffle ingredients');
-    setMImg('/assets/premix.jpg');
-    setMDesc('');
-    setMUnit('Bottles');
-    setMInc('1');
-    setMInit('10');
-    setMThresh('4');
-    setMCost('150');
-    setMatModalOpen(true);
-  };
-
-  const openEditMaterial = (m: HqMaterial) => {
-    setEditingMat(m);
-    setMName(m.name);
-    setMSku(m.sku);
-    setMCat(m.category);
-    setMImg(m.image_path);
-    setMDesc(m.description || '');
-    setMUnit(m.unit);
-    setMInc(String(m.quantity_increment || 1));
-    setMThresh(String(m.low_stock_threshold));
-    setMCost(String(m.internal_cost || 0));
-    setMatModalOpen(true);
-  };
-
-  const handleSaveMaterial = async (e: React.FormEvent) => {
+  const saveMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
-    setMatSaving(true);
+    setFormError(null);
+    setSaving(true);
+    const { sku, initial_stock, ...rest } = form;
+    const body = { ...rest, internal_cost: form.internal_cost || 0 };
     try {
-      if (editingMat) {
-        await api.hqUpdateMaterial(editingMat.id, {
-          name: mName,
-          category: mCat,
-          description: mDesc,
-          image_path: mImg,
-          unit: mUnit,
-          quantity_increment: Number(mInc),
-          low_stock_threshold: Number(mThresh),
-          internal_cost: Number(mCost),
-        });
-      } else {
-        await api.hqCreateMaterial({
-          name: mName,
-          sku: mSku,
-          category: mCat,
-          description: mDesc,
-          image_path: mImg,
-          unit: mUnit,
-          quantity_increment: Number(mInc),
-          initial_stock: Number(mInit),
-          low_stock_threshold: Number(mThresh),
-          internal_cost: Number(mCost),
-        });
-      }
-      setMatModalOpen(false);
-      loadInventory();
+      if (editing) await api.hqUpdateMaterial(editing.id, body);
+      else await api.hqCreateMaterial({ ...body, sku, initial_stock: initial_stock || 0 });
+      toast(editing ? `${form.name} saved.` : `${form.name} added to the catalogue.`);
+      setFormOpen(false);
+      load();
     } catch (err: any) {
-      alert(err.message || 'Failed to save material');
+      setFormError(err.message);
     } finally {
-      setMatSaving(false);
+      setSaving(false);
     }
   };
 
-  const statusTone = (s: string) => (s === 'Available' ? 'green' : s === 'Low Stock' ? 'orange' : 'red');
+  const toggleArchive = async (m: HqMaterial) => {
+    if (m.is_active) {
+      const ok = await confirm({
+        title: `Archive ${m.name}?`,
+        message: "Branches won't see it or be able to order it. Open orders and stock history are kept, and you can restore it any time.",
+        confirmLabel: 'Archive',
+        danger: true,
+      });
+      if (ok === null) return;
+    }
+    try {
+      await api.hqUpdateMaterial(m.id, { is_active: !m.is_active });
+      toast(m.is_active ? `${m.name} archived.` : `${m.name} is back in the catalogue.`);
+      setFormOpen(false);
+      load();
+    } catch (err: any) {
+      toast(err.message, 'error');
+    }
+  };
 
-  const previewPhysical =
-    drawerMat && !isNaN(Number(qtyInput))
-      ? Number(((drawerMat.physical_quantity || 0) + Number(qtyInput)).toFixed(2))
-      : drawerMat?.physical_quantity || 0;
-  const previewAvailable =
-    drawerMat ? Math.max(0, Number((previewPhysical - (drawerMat.reserved_quantity || 0)).toFixed(2))) : 0;
+  const unitLocked = !!editing && ((editing.physical_quantity || 0) > 0 || (editing.reserved_quantity || 0) > 0);
 
   return (
-    <PageTransition className="space-y-5 max-w-7xl mx-auto">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="font-display font-bold text-2xl text-dark-chocolate">Central Inventory</h2>
-          <p className="text-xs text-chocolate-500 mt-0.5">
-            One shared warehouse inventory — physical stock, reserved quantities, and live branch availability.
-          </p>
-        </div>
+    <PageTransition className="space-y-5">
+      <PageHeader title="Inventory" description="One shared warehouse. Branches can order whatever isn't already reserved.">
+        <Button variant="outline" onClick={() => openForm(null)}>New ingredient</Button>
+        <Button onClick={() => openStock(null)}><Plus className="w-4 h-4" /> Add stock</Button>
+      </PageHeader>
 
-        <div className="flex items-center space-x-2">
-          <div className="bg-milk-white border border-vanilla-300 rounded-[12px] p-1 flex">
-            <button
-              onClick={() => setView('cards')}
-              aria-label="Card view"
-              className={`p-1.5 rounded-lg ${view === 'cards' ? 'bg-waffle-100 text-caramel-brown' : 'text-chocolate-400'}`}
-            >
-              <LayoutGrid className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => setView('table')}
-              aria-label="Table view"
-              className={`p-1.5 rounded-lg ${view === 'table' ? 'bg-waffle-100 text-caramel-brown' : 'text-chocolate-400'}`}
-            >
-              <Table2 className="w-4 h-4" />
-            </button>
-          </div>
-          <Button onClick={openNewMaterial}>
-            <Plus className="w-4 h-4" />
-            <span>Add Ingredient</span>
-          </Button>
+      <div className="flex flex-col lg:flex-row lg:items-center gap-3">
+        <FilterTabs
+          label="Filter by stock level"
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: 'all', label: 'All', count: active.length },
+            { value: 'attention', label: 'Low or out', count: attention.length },
+            ...(archived.length ? [{ value: 'archived' as const, label: 'Archived', count: archived.length }] : []),
+          ]}
+        />
+        <div className="flex flex-col sm:flex-row gap-2.5 lg:ml-auto">
+          <SearchInput value={search} onChange={setSearch} placeholder="Name or material ID" className="sm:w-72" />
+          <select value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Category" className="field sm:w-52">
+            <option value="all">All categories</option>
+            {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+          </select>
         </div>
       </div>
 
-      {toastMsg && (
-        <div className="p-3.5 rounded-2xl bg-pistachio-green/70 border border-emerald-300 text-emerald-950 text-xs font-bold">
-          {toastMsg}
-        </div>
-      )}
-
-      {/* Search & Categories */}
-      <div className="bg-milk-white rounded-[18px] border border-vanilla-300/80 p-3.5 shadow-soft space-y-3">
-        <div className="relative">
-          <Search className="w-4 h-4 text-chocolate-400 absolute left-3.5 top-2.5" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search ingredient name, SKU, or category..."
-            className="w-full pl-9 pr-4 py-2 text-xs rounded-[12px] border border-vanilla-300 bg-vanilla-100/40 focus:bg-milk-white focus:outline-none focus:ring-2 focus:ring-waffle-yellow"
-          />
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {CATEGORIES.map((c) => (
-            <button
-              key={c}
-              onClick={() => setCategory(c)}
-              className={`px-3 py-1.5 rounded-full text-xs font-bold transition-colors ${
-                category === c ? 'bg-waffle-yellow text-dark-chocolate' : 'bg-vanilla-100 text-chocolate-600 hover:bg-vanilla-200'
-              }`}
-            >
-              {c === 'all' ? 'All Categories' : c}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {loading ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          <SkeletonCard className="h-64" />
-          <SkeletonCard className="h-64" />
-          <SkeletonCard className="h-64" />
-          <SkeletonCard className="h-64" />
-        </div>
-      ) : view === 'cards' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {materials.map((m) => (
-            <div key={m.id} className="bg-milk-white rounded-[20px] border border-vanilla-300/80 p-4 shadow-soft flex flex-col justify-between space-y-3.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="w-16 h-16 rounded-2xl bg-vanilla-100 border border-vanilla-200 p-1.5 shrink-0 overflow-hidden">
-                  <BrandIllustration name={m.image_path} alt={m.name} className="w-full h-full rounded-xl" />
-                </div>
-                <Badge tone={statusTone(m.stock_status)}>{m.stock_status}</Badge>
-              </div>
-
-              <div>
-                <span className="text-[10px] font-bold text-chocolate-400">
-                  {m.sku} • {m.category}
-                </span>
-                <h3 className="font-bold text-sm text-dark-chocolate mt-0.5">{m.name}</h3>
-                {m.description && <p className="text-[11px] text-chocolate-500 mt-0.5 line-clamp-1">{m.description}</p>}
-              </div>
-
-              <div className="rounded-xl bg-vanilla-100/70 border border-vanilla-200 p-2.5 space-y-1 text-xs tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-chocolate-500">Physical warehouse</span>
-                  <span className="font-bold text-dark-chocolate">{m.physical_quantity} {m.unit}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-chocolate-500">Reserved for orders</span>
-                  <span className="font-bold text-caramel-brown">{m.reserved_quantity} {m.unit}</span>
-                </div>
-                <div className="flex justify-between pt-1 border-t border-vanilla-200">
-                  <span className="font-bold text-chocolate-700">Available to order</span>
-                  <span className={`font-extrabold ${m.available_quantity <= 0 ? 'text-rose-700' : 'text-emerald-800'}`}>
-                    {m.available_quantity} {m.unit}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <button
-                  onClick={() => openEditMaterial(m)}
-                  className="px-2.5 py-2 rounded-[10px] bg-vanilla-100 hover:bg-vanilla-200 text-chocolate-700 text-xs font-bold flex items-center space-x-1"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span>Edit</span>
-                </button>
-                <button
-                  onClick={() => openStockDrawer(m, 'adjust')}
-                  className="px-2.5 py-2 rounded-[10px] bg-vanilla-100 hover:bg-vanilla-200 text-chocolate-700 text-xs font-bold"
-                  title="Adjust stock"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                </button>
-                <Button size="sm" className="flex-1" onClick={() => openStockDrawer(m, 'add')}>
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Stock</span>
-                </Button>
-              </div>
-            </div>
-          ))}
+      {error && <LoadError message={error} onRetry={load} />}
+      {!all ? (
+        !error && <SkeletonCard className="h-96" />
+      ) : visible.length === 0 ? (
+        <div className="panel">
+          <EmptyState image="empty-stock" title={filter === 'attention' && !q ? 'Everything is well stocked' : 'No ingredients match'} hint={q ? 'Check the spelling or clear the search.' : undefined} />
         </div>
       ) : (
-        <div className="bg-milk-white rounded-[20px] border border-vanilla-300/80 shadow-soft overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-vanilla-100 text-chocolate-600 font-bold">
-                <tr>
-                  <th className="px-4 py-3">Material</th>
-                  <th className="px-4 py-3">Category</th>
-                  <th className="px-4 py-3 text-right">Physical</th>
-                  <th className="px-4 py-3 text-right">Reserved</th>
-                  <th className="px-4 py-3 text-right">Available</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-vanilla-200">
-                {materials.map((m) => (
-                  <tr key={m.id} className="hover:bg-vanilla-100/40">
-                    <td className="px-4 py-3">
-                      <div className="flex items-center space-x-2.5">
-                        <div className="w-9 h-9 rounded-lg bg-vanilla-100 p-0.5 overflow-hidden">
-                          <BrandIllustration name={m.image_path} className="w-full h-full rounded" />
-                        </div>
-                        <div>
-                          <span className="font-bold text-dark-chocolate block">{m.name}</span>
-                          <span className="text-[10px] text-chocolate-400">{m.sku}</span>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-chocolate-600">{m.category}</td>
-                    <td className="px-4 py-3 text-right font-semibold tabular-nums">{m.physical_quantity} {m.unit}</td>
-                    <td className="px-4 py-3 text-right font-semibold text-caramel-brown tabular-nums">{m.reserved_quantity} {m.unit}</td>
-                    <td className="px-4 py-3 text-right font-extrabold tabular-nums">{m.available_quantity} {m.unit}</td>
-                    <td className="px-4 py-3"><Badge tone={statusTone(m.stock_status)}>{m.stock_status}</Badge></td>
-                    <td className="px-4 py-3 text-right space-x-1.5">
-                      <Button size="sm" variant="outline" onClick={() => openEditMaterial(m)}>Edit</Button>
-                      <Button size="sm" onClick={() => openStockDrawer(m, 'add')}>Add Stock</Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+        <div className="panel overflow-hidden">
+          <div className="px-5 py-3 border-b border-vanilla-300"><StockLegend /></div>
+          <ul className="divide-y divide-vanilla-300">
+            {visible.map((m) => (
+              <li key={m.id} className="px-5 py-4 grid grid-cols-[48px_minmax(0,1fr)] lg:grid-cols-[48px_minmax(0,1.1fr)_minmax(0,1.3fr)_auto] gap-x-4 gap-y-3 items-center">
+                <BrandIllustration name={m.image_path} alt="" className="w-12 h-12 rounded-lg" />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <span className="font-bold text-sm">{m.name}</span>
+                    {(m.stock_status !== 'Available' || !m.is_active) && <StockBadge material={m} />}
+                  </div>
+                  <p className="text-sm text-chocolate-600">{m.sku}, {m.category}</p>
+                </div>
+                <div className="col-span-2 lg:col-span-1">
+                  <StockMeter material={m} />
+                  <div className="flex justify-between gap-3 mt-1.5 text-sm tabular-nums">
+                    <span><b>{formatQty(m.available_quantity, m.unit)}</b> available</span>
+                    <span className="text-chocolate-600">
+                      {m.reserved_quantity ? `${formatQty(m.reserved_quantity, m.unit)} reserved, ` : ''}{formatQty(m.physical_quantity || 0, m.unit)} on shelf
+                    </span>
+                  </div>
+                </div>
+                <div className="col-span-2 lg:col-span-1 flex gap-1.5">
+                  <Button size="sm" variant="ghost" aria-label={`Edit ${m.name}`} onClick={() => openForm(m)}>Edit</Button>
+                  <Button size="sm" variant="ghost" aria-label={`Correct the count of ${m.name}`} onClick={() => openStock(m.id, 'adjust')}>Correct</Button>
+                  <Button size="sm" variant="outline" aria-label={`Add stock of ${m.name}`} onClick={() => openStock(m.id)}>Add stock</Button>
+                </div>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
-      {/* Add Stock / Adjust Side Drawer */}
-      <Sheet
-        open={!!drawerMat}
-        onClose={() => setDrawerMat(null)}
-        title={drawerMode === 'add' ? 'Add Stock to Warehouse' : 'Adjust Warehouse Stock'}
-        subtitle={drawerMat ? `${drawerMat.name} (${drawerMat.sku})` : ''}
-      >
-        {drawerMat && (
-          <form onSubmit={handleConfirmDrawer} className="space-y-5">
-            <div className="flex items-center space-x-3.5 p-3.5 rounded-2xl bg-vanilla-100 border border-vanilla-200">
-              <div className="w-14 h-14 rounded-xl bg-milk-white p-1 shrink-0 overflow-hidden">
-                <BrandIllustration name={drawerMat.image_path} className="w-full h-full rounded-lg" />
-              </div>
-              <div>
-                <p className="font-bold text-sm text-dark-chocolate">{drawerMat.name}</p>
-                <p className="text-xs text-chocolate-500">Measured in {drawerMat.unit}</p>
-              </div>
-            </div>
-
-            {/* Mode Switcher */}
-            <div className="grid grid-cols-2 gap-2 bg-vanilla-100 p-1 rounded-btn">
+      <Sheet open={drawerOpen} onClose={() => setDrawerOpen(false)} title={mode === 'add' ? 'Add stock' : 'Correct the count'} subtitle={mode === 'add' ? 'For new deliveries to the warehouse' : 'When the shelf and the system disagree'}>
+        <form onSubmit={saveStock} className="space-y-5">
+          <div role="group" aria-label="What are you doing?" className="grid grid-cols-2 gap-1 bg-vanilla-200 p-1 rounded-btn">
+            {(['add', 'adjust'] as const).map((k) => (
               <button
+                key={k}
                 type="button"
-                onClick={() => {
-                  setDrawerMode('add');
-                  setQtyInput('5');
-                  setDrawerErr(null);
-                }}
-                className={`py-2 rounded-lg text-xs font-bold ${drawerMode === 'add' ? 'bg-waffle-yellow text-dark-chocolate' : 'text-chocolate-500'}`}
+                aria-pressed={mode === k}
+                onClick={() => { setMode(k); setFormError(null); }}
+                className={`h-10 rounded-[9px] text-sm font-semibold ${mode === k ? 'bg-milk-white shadow-soft' : 'text-chocolate-600'}`}
               >
-                Add Stock
+                {k === 'add' ? 'Add stock' : 'Correct count'}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDrawerMode('adjust');
-                  setQtyInput('-1');
-                  setDrawerErr(null);
-                }}
-                className={`py-2 rounded-lg text-xs font-bold ${drawerMode === 'adjust' ? 'bg-waffle-yellow text-dark-chocolate' : 'text-chocolate-500'}`}
-              >
-                Adjust Stock
-              </button>
-            </div>
-
-            {/* Current Stock Snapshot */}
-            <div className="grid grid-cols-3 gap-2 text-center text-xs bg-vanilla-100/70 p-3 rounded-2xl border border-vanilla-200">
-              <div>
-                <span className="text-[10px] text-chocolate-400 block">Physical</span>
-                <span className="font-extrabold text-dark-chocolate tabular-nums">{drawerMat.physical_quantity}</span>
-              </div>
-              <div>
-                <span className="text-[10px] text-chocolate-400 block">Reserved</span>
-                <span className="font-extrabold text-caramel-brown tabular-nums">{drawerMat.reserved_quantity}</span>
-              </div>
-              <div>
-                <span className="text-[10px] text-chocolate-400 block">Available</span>
-                <span className="font-extrabold text-emerald-800 tabular-nums">{drawerMat.available_quantity}</span>
-              </div>
-            </div>
-
-            {drawerErr && (
-              <div className="p-3 rounded-xl bg-strawberry-pink/70 border border-rose-300 text-rose-950 text-xs font-semibold">
-                {drawerErr}
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">
-                {drawerMode === 'add' ? `Quantity to add (${drawerMat.unit}) *` : `Adjustment delta (+ or -) (${drawerMat.unit}) *`}
-              </label>
-              <input
-                type="number"
-                step="0.1"
-                min={drawerMode === 'add' ? '0.1' : undefined}
-                required
-                value={qtyInput}
-                onChange={(e) => setQtyInput(e.target.value)}
-                className="w-full px-3.5 py-2.5 text-base font-extrabold rounded-btn border border-vanilla-300 tabular-nums"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">
-                {drawerMode === 'add' ? 'Notes (Optional)' : 'Mandatory Reason *'}
-              </label>
-              <textarea
-                rows={2}
-                required={drawerMode === 'adjust'}
-                value={notesInput}
-                onChange={(e) => setNotesInput(e.target.value)}
-                placeholder={drawerMode === 'add' ? 'Supplier batch arrival...' : 'Damaged container, recount correction...'}
-                className="w-full px-3.5 py-2 text-xs rounded-btn border border-vanilla-300"
-              />
-            </div>
-
-            {/* Updated Stock Preview */}
-            <div className="p-3.5 rounded-2xl bg-waffle-50 border border-waffle-200 space-y-1 text-xs">
-              <p className="font-bold text-caramel-brown">Updated Stock Preview</p>
-              <div className="flex justify-between tabular-nums">
-                <span>New physical stock</span>
-                <span className="font-extrabold">{previewPhysical} {drawerMat.unit}</span>
-              </div>
-              <div className="flex justify-between tabular-nums">
-                <span>New available to order</span>
-                <span className="font-extrabold text-emerald-800">{previewAvailable} {drawerMat.unit}</span>
-              </div>
-            </div>
-
-            <div className="flex gap-2 pt-2">
-              <Button type="button" variant="secondary" className="flex-1" onClick={() => setDrawerMat(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" className="flex-1" disabled={drawerSaving}>
-                {drawerSaving ? 'Saving...' : 'Confirm'}
-              </Button>
-            </div>
-          </form>
-        )}
-      </Sheet>
-
-      {/* Add / Edit Material Modal */}
-      <Modal
-        isOpen={matModalOpen}
-        onClose={() => setMatModalOpen(false)}
-        title={editingMat ? `Edit ${editingMat.name}` : 'Add Raw Material'}
-        maxWidth="lg"
-      >
-        <form onSubmit={handleSaveMaterial} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Ingredient Name *</label>
-              <input type="text" required value={mName} onChange={(e) => setMName(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Material ID / SKU</label>
-              <input type="text" disabled={!!editingMat} value={mSku} onChange={(e) => setMSku(e.target.value)} placeholder="Auto e.g. MAT-017" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300 disabled:opacity-60" />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Category *</label>
-              <select value={mCat} onChange={(e) => setMCat(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300 bg-milk-white">
-                {CATEGORIES.filter((c) => c !== 'all').map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Measurement Unit *</label>
-              <select value={mUnit} onChange={(e) => setMUnit(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300 bg-milk-white">
-                {UNITS.map((u) => (
-                  <option key={u} value={u}>{u}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Illustration Asset</label>
-              <select value={mImg} onChange={(e) => setMImg(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300 bg-milk-white">
-                {ASSETS.map((a) => (
-                  <option key={a.path} value={a.path}>{a.label}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {!editingMat && (
-              <div>
-                <label className="block text-xs font-bold text-chocolate-700 mb-1">Initial Stock</label>
-                <input type="number" step="0.5" min="0" value={mInit} onChange={(e) => setMInit(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
-              </div>
-            )}
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Order Step</label>
-              <input type="number" step="0.25" min="0.25" value={mInc} onChange={(e) => setMInc(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Low-Stock Threshold</label>
-              <input type="number" step="0.5" min="0" value={mThresh} onChange={(e) => setMThresh(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-chocolate-700 mb-1">Internal Cost (Optional)</label>
-              <input type="number" min="0" value={mCost} onChange={(e) => setMCost(e.target.value)} className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
-            </div>
+            ))}
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-chocolate-700 mb-1">Description</label>
-            <input type="text" value={mDesc} onChange={(e) => setMDesc(e.target.value)} placeholder="500 ml bottle, grade-A..." className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            <label htmlFor="stock-material" className="label">Ingredient</label>
+            <select id="stock-material" required value={drawerId ?? ''} onChange={(e) => { setDrawerId(Number(e.target.value) || null); setCounted(''); setFormError(null); }} className="field">
+              <option value="">Choose an ingredient</option>
+              {(material && !material.is_active ? [material, ...active] : active).map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select>
           </div>
 
-          <div className="pt-3 flex justify-end space-x-2 border-t border-vanilla-200">
-            <Button type="button" variant="secondary" onClick={() => setMatModalOpen(false)}>Cancel</Button>
-            <Button type="submit" disabled={matSaving}>{matSaving ? 'Saving...' : 'Save Ingredient'}</Button>
+          {material && (
+            <>
+              <div>
+                <StockMeter material={material} />
+                <p className="text-sm text-chocolate-600 mt-2">
+                  {formatQty(physical, material.unit)} on the shelf{reserved > 0 && `, ${formatQty(reserved, material.unit)} of it reserved for orders`}.
+                </p>
+              </div>
+
+              {mode === 'add' ? (
+                <div>
+                  <label htmlFor="stock-qty" className="label">How many {material.unit.toLowerCase()} arrived?</label>
+                  <input id="stock-qty" type="number" inputMode="decimal" required min={stepAttr} step={stepAttr} value={qty} onChange={(e) => setQty(e.target.value)} className="field text-lg font-bold tabular-nums" />
+                </div>
+              ) : (
+                <div>
+                  <label htmlFor="stock-count" className="label">How many {material.unit.toLowerCase()} are really on the shelf?</label>
+                  <input id="stock-count" type="number" inputMode="decimal" required min={reserved} step={stepAttr} value={counted} onChange={(e) => setCounted(e.target.value)} className="field text-lg font-bold tabular-nums" />
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="stock-notes" className="label">{mode === 'add' ? 'Note (optional)' : 'What happened?'}</label>
+                <input id="stock-notes" required={mode === 'adjust'} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={mode === 'add' ? 'Supplier or batch' : 'Damaged, expired, miscounted…'} className="field" />
+              </div>
+
+              {delta !== 0 && Number.isFinite(delta) && nextPhysical >= reserved && (
+                <p className="bg-waffle-100 rounded-btn px-4 py-3 text-sm">
+                  {mode === 'adjust' && <>Changes the count by <b>{delta > 0 ? '+' : ''}{delta}</b>. </>}
+                  Branches will be able to order <b>{formatQty(roundQty(nextPhysical - reserved), material.unit)}</b>.
+                </p>
+              )}
+            </>
+          )}
+
+          {formError && <Notice>{formError}</Notice>}
+          <Button type="submit" size="lg" className="w-full" disabled={saving || !material}>
+            {saving ? 'Saving…' : mode === 'add' ? 'Add stock' : 'Save corrected count'}
+          </Button>
+          {material && (
+            <button type="button" onClick={() => navigate(`/admin/history?search=${encodeURIComponent(material.name)}`)} className="block mx-auto text-sm font-semibold text-caramel-brown hover:underline">
+              See its stock history
+            </button>
+          )}
+        </form>
+      </Sheet>
+
+      <Modal isOpen={formOpen} onClose={() => setFormOpen(false)} title={editing ? `Edit ${editing.name}` : 'New ingredient'} maxWidth="xl">
+        <form onSubmit={saveMaterial} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_170px] gap-4">
+            <div>
+              <label htmlFor="m-name" className="label">Name</label>
+              <input id="m-name" required value={form.name} onChange={set('name')} className="field" />
+            </div>
+            <div>
+              <label htmlFor="m-sku" className="label">Material ID</label>
+              <input id="m-sku" disabled={!!editing} value={form.sku} onChange={set('sku')} placeholder="Automatic" className="field" />
+            </div>
+          </div>
+          <div>
+            <label htmlFor="m-desc" className="label">Description</label>
+            <input id="m-desc" value={form.description} onChange={set('description')} placeholder="e.g. 500 ml squeeze bottle" className="field" />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="m-cat" className="label">Category</label>
+              <select id="m-cat" value={form.category} onChange={set('category')} className="field">
+                {[...new Set([form.category, ...CATEGORIES])].map((c) => <option key={c}>{c}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="m-img" className="label">Picture</label>
+              <div className="flex gap-2">
+                <BrandIllustration name={form.image_path} alt="" className="w-11 h-11 rounded-lg shrink-0" />
+                <select id="m-img" value={form.image_path} onChange={set('image_path')} className="field">
+                  {ASSETS.map((a) => <option key={a.path} value={a.path}>{a.label}</option>)}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label htmlFor="m-unit" className="label">Measured in</label>
+              <select id="m-unit" disabled={unitLocked} value={form.unit} onChange={set('unit')} className="field">
+                {[...new Set([form.unit, ...UNITS])].map((u) => <option key={u}>{u}</option>)}
+              </select>
+              {unitLocked && <p className="text-xs text-chocolate-600 mt-1">Locked while there is stock.</p>}
+            </div>
+            <div>
+              <label htmlFor="m-step" className="label">Branches order in steps of</label>
+              <input id="m-step" type="number" required min={isCountedUnit(form.unit) ? 1 : 0.01} step={isCountedUnit(form.unit) ? 1 : 0.01} value={form.quantity_increment} onChange={set('quantity_increment')} className="field" />
+            </div>
+            {!editing && (
+              <div>
+                <label htmlFor="m-init" className="label">Stock on the shelf now</label>
+                <input id="m-init" type="number" min={0} step={isCountedUnit(form.unit) ? 1 : 0.01} value={form.initial_stock} onChange={set('initial_stock')} className="field" />
+              </div>
+            )}
+            <div>
+              <label htmlFor="m-low" className="label">Warn me at or below</label>
+              <input id="m-low" type="number" required min={0} step="any" value={form.low_stock_threshold} onChange={set('low_stock_threshold')} className="field" />
+            </div>
+            <div>
+              <label htmlFor="m-cost" className="label">Cost per unit, ₹ (hidden from branches)</label>
+              <input id="m-cost" type="number" min={0} step="any" value={form.internal_cost} onChange={set('internal_cost')} className="field" />
+            </div>
+          </div>
+          {formError && <Notice>{formError}</Notice>}
+          <div className="pt-2 flex items-center gap-2">
+            {editing && (
+              <Button variant={editing.is_active ? 'danger' : 'outline'} onClick={() => toggleArchive(editing)}>
+                {editing.is_active ? 'Archive' : 'Restore'}
+              </Button>
+            )}
+            <Button variant="ghost" className="ml-auto" onClick={() => setFormOpen(false)}>Go back</Button>
+            <Button type="submit" disabled={saving}>{saving ? 'Saving…' : editing ? 'Save changes' : 'Add ingredient'}</Button>
           </div>
         </form>
       </Modal>

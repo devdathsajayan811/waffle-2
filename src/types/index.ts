@@ -72,6 +72,8 @@ export interface HqMaterial {
   physical_quantity?: number;
   reserved_quantity?: number;
   available_quantity: number;
+  /** Available stock rounded down to whole order steps: the most a branch can order */
+  orderable_quantity: number;
   stock_status: 'Available' | 'Low Stock' | 'Out of Stock';
   updated_at?: string;
 }

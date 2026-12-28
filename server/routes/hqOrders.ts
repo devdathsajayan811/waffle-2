@@ -1,9 +1,26 @@
 import { Router, Response } from 'express';
 import { dbQuery } from '../db.js';
-import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
+import { AuthenticatedRequest, authenticateToken } from '../middleware/auth.js';
 import { broadcastEvent } from '../events.js';
+import { HttpError, sendError, text } from '../http.js';
+import {
+  OrderStatus,
+  canTransition,
+  isCountedUnit,
+  isMultipleOfStep,
+  isOrderStatus,
+  orderableQuantity,
+  roleMayTransition,
+  roundQty,
+} from '../../shared/rules.js';
 
 const router = Router();
+
+const ORDER_SELECT = `
+  SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone
+  FROM hq_orders o
+  JOIN hq_branches b ON o.branch_id = b.id
+`;
 
 function hydrateOrders(orders: any[]) {
   return orders.map((o) => ({
@@ -13,21 +30,36 @@ function hydrateOrders(orders: any[]) {
   }));
 }
 
+function loadOrder(orderId: number) {
+  return hydrateOrders([dbQuery.get(`${ORDER_SELECT} WHERE o.id = ?`, [orderId])])[0];
+}
+
+function notifyAdmin(type: string, title: string, message: string, ref: { orderId?: number; materialId?: number }) {
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, type, related_order_id, related_material_id, title, message)
+     VALUES ('ADMIN', ?, ?, ?, ?, ?)`,
+    [type, ref.orderId ?? null, ref.materialId ?? null, title, message]
+  );
+}
+
+function notifyBranch(branchId: number, type: string, orderId: number, title: string, message: string) {
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message)
+     VALUES ('BRANCH', ?, ?, ?, ?, ?)`,
+    [branchId, type, orderId, title, message]
+  );
+}
+
 // GET orders (ADMIN sees all with filters; BRANCH sees ONLY its own branch_id)
+// `from` (inclusive) and `to` (exclusive) are ISO instants, so the caller's own day boundaries are respected.
 router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const { status, branch_id, search, start_date, end_date } = req.query;
+  const { status, branch_id, search, from, to } = req.query;
   const isAdmin = req.user!.role === 'ADMIN';
 
-  let sql = `
-    SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone
-    FROM hq_orders o
-    JOIN hq_branches b ON o.branch_id = b.id
-    WHERE 1=1
-  `;
+  let sql = `${ORDER_SELECT} WHERE 1=1`;
   const params: any[] = [];
 
   if (!isAdmin) {
-    if (!req.user!.branch_id) return res.status(403).json({ error: 'No branch linked to account' });
     sql += ` AND o.branch_id = ?`;
     params.push(req.user!.branch_id);
   } else if (branch_id && branch_id !== 'all') {
@@ -36,47 +68,40 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
   }
 
   if (status && status !== 'all') {
-    if (status === 'New') {
-      sql += ` AND o.status IN ('Order Placed', 'Approved')`;
-    } else if (status === 'Completed') {
+    if (status === 'Completed') {
       sql += ` AND o.status = 'Delivered'`;
     } else if (status === 'Cancelled') {
       sql += ` AND o.status IN ('Cancelled', 'Rejected')`;
+    } else if (status === 'New') {
+      sql += ` AND o.status = 'Order Placed'`;
     } else {
       sql += ` AND o.status = ?`;
-      params.push(status);
+      params.push(String(status));
     }
   }
 
-  if (start_date) {
-    sql += ` AND DATE(o.created_at) >= ?`;
-    params.push(start_date);
+  if (from) {
+    sql += ` AND datetime(o.created_at) >= datetime(?)`;
+    params.push(String(from));
   }
-  if (end_date) {
-    sql += ` AND DATE(o.created_at) <= ?`;
-    params.push(end_date);
+  if (to) {
+    sql += ` AND datetime(o.created_at) < datetime(?)`;
+    params.push(String(to));
   }
-  if (search && typeof search === 'string' && search.trim()) {
+  if (typeof search === 'string' && search.trim()) {
     sql += ` AND (o.order_number LIKE ? OR b.name LIKE ? OR b.branch_code LIKE ?)`;
     const t = `%${search.trim()}%`;
     params.push(t, t, t);
   }
 
   sql += ` ORDER BY o.id DESC`;
-  const rows = dbQuery.all(sql, params);
-  return res.json(hydrateOrders(rows));
+  return res.json(hydrateOrders(dbQuery.all(sql, params)));
 });
 
 // GET single order (Enforces strict branch ownership!)
 router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const idParam = req.params.id;
-  const order = dbQuery.get(
-    `SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone
-     FROM hq_orders o
-     JOIN hq_branches b ON o.branch_id = b.id
-     WHERE o.id = ? OR o.order_number = ?`,
-    [Number(idParam) || -1, idParam]
-  );
+  const idParam = String(req.params.id);
+  const order = dbQuery.get(`${ORDER_SELECT} WHERE o.id = ? OR o.order_number = ?`, [Number(idParam) || -1, idParam]);
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
   if (req.user!.role === 'BRANCH' && order.branch_id !== req.user!.branch_id) {
@@ -88,7 +113,9 @@ router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response)
 
 // POST confirm & place internal branch order (Atomic reservation + Idempotency protection)
 router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const { items, notes, idempotency_key } = req.body;
+  const { items } = req.body;
+  const notes = text(req.body.notes);
+  const idempotencyKey = text(req.body.idempotency_key) || null;
 
   // Derive branch strictly from authenticated account (never trust client-supplied branch_id for BRANCH role)
   const targetBranchId = req.user!.role === 'BRANCH' ? req.user!.branch_id : Number(req.body.branch_id);
@@ -103,45 +130,38 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
   // Merge duplicate material_id lines safely
   const merged = new Map<number, number>();
   for (const line of items) {
-    const mId = Number(line.material_id);
-    const qty = Number(line.quantity);
-    if (!mId || isNaN(qty) || qty <= 0) {
+    const mId = Number(line?.material_id);
+    const qty = Number(line?.quantity);
+    if (!Number.isInteger(mId) || mId <= 0 || !Number.isFinite(qty) || qty <= 0) {
       return res.status(400).json({ error: 'Every material line must have a valid positive quantity.' });
     }
-    merged.set(mId, Number(((merged.get(mId) || 0) + qty).toFixed(4)));
+    merged.set(mId, roundQty((merged.get(mId) || 0) + qty));
   }
 
   try {
     const outcome = dbQuery.transaction(() => {
-      // Idempotency protection against double-click or retry
-      if (idempotency_key) {
-        const existing = dbQuery.get(
-          `SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location
-           FROM hq_orders o JOIN hq_branches b ON o.branch_id = b.id
-           WHERE o.idempotency_key = ?`,
-          [idempotency_key]
-        );
+      // Idempotency protection against double-click or retry (keys belong to one branch only)
+      if (idempotencyKey) {
+        const existing = dbQuery.get(`SELECT id, branch_id FROM hq_orders WHERE idempotency_key = ?`, [idempotencyKey]);
         if (existing) {
-          return { idempotent: true, order: hydrateOrders([existing])[0] };
+          if (existing.branch_id !== targetBranchId) throw new HttpError(409, 'Please refresh and submit your basket again.');
+          return { idempotent: true, order: loadOrder(existing.id) };
         }
       }
 
       const branch = dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [targetBranchId]);
       if (!branch || branch.status !== 'Active') {
-        throw new Error('Branch account is inactive and cannot place orders.');
+        throw new HttpError(403, 'Branch account is inactive and cannot place orders.');
       }
 
-      // Generate next WW-ORD-XXXX
-      const countRow = dbQuery.get(`SELECT COALESCE(MAX(id), 0) as maxId FROM hq_orders`);
-      const nextNum = Number(countRow?.maxId || 0) + 1;
+      const nextNum = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as maxId FROM hq_orders`)?.maxId || 0) + 1;
       const orderNumber = `WW-ORD-${String(nextNum).padStart(4, '0')}`;
 
-      const orderRes = dbQuery.run(
+      const orderId = dbQuery.run(
         `INSERT INTO hq_orders (order_number, branch_id, requested_by_user_id, requested_by_name, status, notes, idempotency_key)
          VALUES (?, ?, ?, ?, 'Order Placed', ?, ?)`,
-        [orderNumber, targetBranchId, req.user!.id, req.user!.name, (notes || '').trim(), idempotency_key || null]
-      );
-      const orderId = orderRes.lastInsertRowid;
+        [orderNumber, targetBranchId, req.user!.id, req.user!.name, notes, idempotencyKey]
+      ).lastInsertRowid;
 
       const lowAlerts: Array<{ id: number; name: string; available: number; unit: string }> = [];
 
@@ -151,39 +171,44 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
           `SELECT m.*, ci.physical_quantity, ci.reserved_quantity
            FROM hq_materials m
            JOIN central_inventory ci ON ci.material_id = m.id
-           WHERE m.id = ? AND m.is_active = 1`,
+           WHERE m.id = ?`,
           [matId]
         );
-        if (!mat) {
-          throw new Error(`Material ID ${matId} is no longer active.`);
+        if (!mat) throw new HttpError(409, 'One of these materials no longer exists. Please remove it and try again.');
+        if (!mat.is_active) throw new HttpError(409, `${mat.name} is no longer offered. Please remove it from your basket.`);
+
+        const step = Number(mat.quantity_increment) || 1;
+        if (!isMultipleOfStep(qty, step) || (isCountedUnit(mat.unit) && !Number.isInteger(qty))) {
+          throw new HttpError(400, `${mat.name} is ordered in steps of ${step} ${mat.unit}. ${qty} is not a valid quantity.`);
         }
 
         const prevPhys = Number(mat.physical_quantity);
         const prevRes = Number(mat.reserved_quantity);
-        const avail = Number((prevPhys - prevRes).toFixed(4));
+        const avail = roundQty(prevPhys - prevRes);
 
         if (avail < qty) {
-          if (avail <= 0) {
-            throw new Error(`${mat.name} is no longer available. Another branch has ordered the remaining stock.`);
-          }
-          throw new Error(
-            `Insufficient stock for ${mat.name}. Available: ${avail} ${mat.unit}, requested: ${qty} ${mat.unit}.`
+          const max = orderableQuantity(avail, step);
+          throw new HttpError(
+            409,
+            max <= 0
+              ? `${mat.name} is out of stock. Another branch may have ordered the last of it.`
+              : `Not enough ${mat.name}: you asked for ${qty} ${mat.unit} and ${max} can be ordered.`
           );
         }
+
+        const nextRes = roundQty(prevRes + qty);
+        const nextAvail = roundQty(prevPhys - nextRes);
 
         // Atomic conditional reserve update
         const upd = dbQuery.run(
           `UPDATE central_inventory
-           SET reserved_quantity = ROUND(reserved_quantity + ?, 4), updated_at = CURRENT_TIMESTAMP
+           SET reserved_quantity = ?, updated_at = CURRENT_TIMESTAMP
            WHERE material_id = ? AND ROUND(physical_quantity - reserved_quantity, 4) >= ?`,
-          [qty, matId, qty]
+          [nextRes, matId, qty]
         );
         if (upd.changes !== 1) {
-          throw new Error(`${mat.name} stock changed concurrently. Please review your basket.`);
+          throw new HttpError(409, `${mat.name} stock changed while you were ordering. Please review your basket.`);
         }
-
-        const nextRes = Number((prevRes + qty).toFixed(4));
-        const nextAvail = Number((prevPhys - nextRes).toFixed(4));
 
         dbQuery.run(
           `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot)
@@ -197,229 +222,183 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
           [matId, qty, prevPhys, prevPhys, prevRes, nextRes, orderId, targetBranchId, req.user!.name, `Reserved for ${orderNumber}`]
         );
 
-        if (nextAvail <= Number(mat.low_stock_threshold)) {
-          lowAlerts.push({ id: matId, name: mat.name, available: nextAvail, unit: mat.unit });
+        // Alert only when this order crosses a line, not on every order while stock stays low
+        const threshold = Number(mat.low_stock_threshold);
+        const ranOut = orderableQuantity(nextAvail, step) <= 0;
+        if (ranOut || (avail > threshold && nextAvail <= threshold)) {
+          lowAlerts.push({ id: matId, name: mat.name, available: ranOut ? 0 : nextAvail, unit: mat.unit });
         }
       }
 
       dbQuery.run(
         `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes)
          VALUES (?, NULL, 'Order Placed', ?, ?)`,
-        [orderId, req.user!.name, (notes || '').trim() || 'Order submitted']
+        [orderId, req.user!.name, notes]
       );
 
-      dbQuery.run(
-        `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message)
-         VALUES ('ADMIN', 'ORDER_NEW', ?, ?, ?)`,
-        [orderId, `New order ${orderNumber}`, `${branch.name} (${branch.branch_code}) placed an order for ${merged.size} material(s).`]
+      notifyAdmin(
+        'ORDER_NEW',
+        `New order ${orderNumber}`,
+        `${branch.name} (${branch.branch_code}) ordered ${merged.size} ${merged.size === 1 ? 'material' : 'materials'}.`,
+        { orderId }
       );
-
       for (const al of lowAlerts) {
-        dbQuery.run(
-          `INSERT INTO hq_notifications (recipient_role, type, related_material_id, title, message)
-           VALUES ('ADMIN', ?, ?, ?, ?)`,
-          [
-            al.available <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK',
-            al.id,
-            al.available <= 0 ? `${al.name} is now out of stock` : `${al.name} is running low`,
-            `Available central stock: ${al.available} ${al.unit}.`,
-          ]
+        notifyAdmin(
+          al.available <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK',
+          al.available <= 0 ? `${al.name} is now out of stock` : `${al.name} is running low`,
+          `Available central stock: ${al.available} ${al.unit}.`,
+          { materialId: al.id }
         );
       }
 
-      const fullOrder = dbQuery.get(
-        `SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location
-         FROM hq_orders o JOIN hq_branches b ON o.branch_id = b.id WHERE o.id = ?`,
-        [orderId]
-      );
-      return { idempotent: false, order: hydrateOrders([fullOrder])[0] };
+      return { idempotent: false, order: loadOrder(orderId) };
     });
 
     if (!outcome.idempotent) {
-      broadcastEvent('inventory:updated', { order_id: outcome.order.id, action: 'reserved' });
-      broadcastEvent('order:updated', { order_id: outcome.order.id, status: 'Order Placed', branch_id: outcome.order.branch_id });
-      broadcastEvent('notification:created', { recipient_role: 'ADMIN' }, { role: 'ADMIN' });
+      broadcastEvent('inventory:updated', { action: 'reserved' });
+      broadcastEvent(
+        'order:updated',
+        { order_id: outcome.order.id, status: 'Order Placed', branch_id: outcome.order.branch_id },
+        { branchId: outcome.order.branch_id }
+      );
+      broadcastEvent('notification:created', {}, { role: 'ADMIN' });
     }
 
     return res.status(outcome.idempotent ? 200 : 201).json(outcome.order);
-  } catch (err: any) {
-    return res.status(409).json({ error: err.message || 'Could not place order due to insufficient stock' });
+  } catch (err) {
+    return sendError(res, err, 'Could not place this order. Please try again.');
   }
 });
 
-// PATCH update order status (Strict lifecycle transitions + atomic dispatch/release)
+const STATUS_TIMESTAMP: Partial<Record<OrderStatus, string>> = {
+  Approved: 'approved_at',
+  Preparing: 'preparing_at',
+  Dispatched: 'dispatched_at',
+  Delivered: 'delivered_at',
+  Cancelled: 'cancelled_at',
+  Rejected: 'cancelled_at',
+};
+
+/** Move an order's stock: dispatch takes it out of the warehouse, release hands the reservation back. */
+function settleStock(order: any, kind: 'dispatch' | 'release', actor: string, reason: string) {
+  const items = dbQuery.all(`SELECT * FROM hq_order_items WHERE order_id = ?`, [order.id]);
+  for (const item of items) {
+    const qty = Number(item.quantity);
+    const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [item.material_id]);
+    const prevPhys = Number(inv?.physical_quantity ?? 0);
+    const prevRes = Number(inv?.reserved_quantity ?? 0);
+    if (!inv || prevRes < qty || prevPhys < qty) {
+      throw new HttpError(409, `Stock records for ${item.material_name_snapshot} don't cover this order. Check its stock history.`);
+    }
+
+    const physDelta = kind === 'dispatch' ? -qty : 0;
+    const nextPhys = roundQty(prevPhys + physDelta);
+    const nextRes = roundQty(prevRes - qty);
+    dbQuery.run(
+      `UPDATE central_inventory SET physical_quantity = ?, reserved_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`,
+      [nextPhys, nextRes, item.material_id]
+    );
+    dbQuery.run(
+      `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        item.material_id,
+        kind === 'dispatch' ? 'Stock dispatched' : 'Reservation released',
+        physDelta,
+        -qty,
+        prevPhys,
+        nextPhys,
+        prevRes,
+        nextRes,
+        order.id,
+        order.branch_id,
+        actor,
+        reason,
+      ]
+    );
+  }
+}
+
+// PATCH update order status (lifecycle is defined once, in shared/rules.ts)
 router.patch('/:id/status', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const orderId = Number(req.params.id);
-  const { status, notes } = req.body;
-  const isAdmin = req.user!.role === 'ADMIN';
+  const status = req.body.status;
+  const notes = text(req.body.notes);
+  const { role, name: actor } = req.user!;
 
-  const valid = ['Approved', 'Preparing', 'Dispatched', 'Delivered', 'Cancelled', 'Rejected'];
-  if (!valid.includes(status)) {
+  if (!isOrderStatus(status) || status === 'Order Placed') {
     return res.status(400).json({ error: 'Invalid order status' });
   }
 
   try {
     const updatedOrder = dbQuery.transaction(() => {
-      const order = dbQuery.get(
-        `SELECT o.*, b.branch_code, b.name as branch_name
-         FROM hq_orders o JOIN hq_branches b ON o.branch_id = b.id WHERE o.id = ?`,
-        [orderId]
-      );
-      if (!order) throw new Error('Order not found');
-
-      if (!isAdmin && order.branch_id !== req.user!.branch_id) {
-        const err: any = new Error('Access denied: Cannot modify another branch order.');
-        err.status = 403;
-        throw err;
+      const order = dbQuery.get(`${ORDER_SELECT} WHERE o.id = ?`, [orderId]);
+      if (!order) throw new HttpError(404, 'Order not found');
+      if (role === 'BRANCH' && order.branch_id !== req.user!.branch_id) {
+        throw new HttpError(403, 'Access denied: Cannot modify another branch order.');
       }
 
-      const prev = order.status;
-      if (prev === status) {
-        throw new Error(`Order is already '${status}'.`);
+      const prev = order.status as OrderStatus;
+      if (prev === status) throw new HttpError(409, `This order is already ${status.toLowerCase()}.`);
+      if (!canTransition(prev, status)) {
+        throw new HttpError(409, `An order that is "${prev}" can't be changed to "${status}".`);
+      }
+      if (!roleMayTransition(prev, status, role)) {
+        throw new HttpError(
+          403,
+          status === 'Cancelled' ? 'Only the branch can cancel its order. Reject it instead.' : 'Only the Main Admin can do this.'
+        );
+      }
+      if (status === 'Rejected' && !notes) {
+        throw new HttpError(400, 'Please give the branch a reason for rejecting this order.');
       }
 
-      const items = dbQuery.all(`SELECT * FROM hq_order_items WHERE order_id = ?`, [orderId]);
-
-      if (status === 'Approved') {
-        if (!isAdmin) throw Object.assign(new Error('Only Main Admin can approve orders'), { status: 403 });
-        if (prev !== 'Order Placed') throw new Error(`Cannot approve order from '${prev}'`);
-        dbQuery.run(`UPDATE hq_orders SET status = 'Approved', approved_at = CURRENT_TIMESTAMP WHERE id = ?`, [orderId]);
-        dbQuery.run(
-          `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message)
-           VALUES ('BRANCH', ?, 'ORDER_APPROVED', ?, ?, ?)`,
-          [order.branch_id, orderId, `Order ${order.order_number} approved`, 'Your order has been approved and queued for packing.']
-        );
-      } else if (status === 'Preparing') {
-        if (!isAdmin) throw Object.assign(new Error('Only Main Admin can mark preparing'), { status: 403 });
-        if (!['Order Placed', 'Approved'].includes(prev)) throw new Error(`Cannot prepare order from '${prev}'`);
-        dbQuery.run(
-          `UPDATE hq_orders SET status = 'Preparing', approved_at = COALESCE(approved_at, CURRENT_TIMESTAMP), preparing_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [orderId]
-        );
-        dbQuery.run(
-          `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message)
-           VALUES ('BRANCH', ?, 'ORDER_PREPARING', ?, ?, ?)`,
-          [order.branch_id, orderId, `Packing ${order.order_number}`, "We're packing your ingredients at the central warehouse."]
-        );
-      } else if (status === 'Dispatched') {
-        if (!isAdmin) throw Object.assign(new Error('Only Main Admin can dispatch orders'), { status: 403 });
-        if (!['Approved', 'Preparing'].includes(prev)) {
-          throw new Error('Order must be Approved or Preparing before Dispatch');
-        }
-
-        // Atomically deduct physical_quantity AND release reserved_quantity in one transaction
-        for (const item of items) {
-          const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [item.material_id]);
-          const qty = Number(item.quantity);
-          if (!inv || Number(inv.physical_quantity) < qty || Number(inv.reserved_quantity) < qty) {
-            throw new Error(`Insufficient physical or reserved stock to dispatch ${item.material_name_snapshot}`);
-          }
-
-          const prevPhys = Number(inv.physical_quantity);
-          const prevRes = Number(inv.reserved_quantity);
-          const nextPhys = Number((prevPhys - qty).toFixed(4));
-          const nextRes = Number((prevRes - qty).toFixed(4));
-
-          const upd = dbQuery.run(
-            `UPDATE central_inventory
-             SET physical_quantity = ?, reserved_quantity = ?, updated_at = CURRENT_TIMESTAMP
-             WHERE material_id = ? AND physical_quantity >= ? AND reserved_quantity >= ?`,
-            [nextPhys, nextRes, item.material_id, qty, qty]
-          );
-          if (upd.changes !== 1) throw new Error(`Dispatch conflict for ${item.material_name_snapshot}`);
-
-          dbQuery.run(
-            `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason)
-             VALUES (?, 'Stock dispatched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [item.material_id, -qty, -qty, prevPhys, nextPhys, prevRes, nextRes, orderId, order.branch_id, req.user!.name, `Dispatched ${order.order_number}`]
-          );
-        }
-
-        dbQuery.run(`UPDATE hq_orders SET status = 'Dispatched', dispatched_at = CURRENT_TIMESTAMP WHERE id = ?`, [orderId]);
-        dbQuery.run(
-          `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message)
-           VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, ?, ?)`,
-          [order.branch_id, orderId, `${order.order_number} is on the way!`, 'Your ingredients have been dispatched. Confirm receipt on arrival.']
-        );
-      } else if (status === 'Delivered') {
-        if (prev !== 'Dispatched') {
-          throw new Error('Order must be Dispatched before confirming delivery');
-        }
-        dbQuery.run(
-          `UPDATE hq_orders SET status = 'Delivered', delivered_at = CURRENT_TIMESTAMP, delivered_by_name = ? WHERE id = ?`,
-          [req.user!.name, orderId]
-        );
-        dbQuery.run(
-          `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message)
-           VALUES ('ADMIN', 'ORDER_DELIVERED', ?, ?, ?)`,
-          [orderId, `${order.order_number} delivered`, `${order.branch_name} confirmed receipt of delivery.`]
-        );
-      } else if (status === 'Cancelled' || status === 'Rejected') {
-        if (status === 'Rejected' && !isAdmin) {
-          throw Object.assign(new Error('Only Main Admin can reject orders'), { status: 403 });
-        }
-        if (!['Order Placed', 'Approved', 'Preparing'].includes(prev)) {
-          throw new Error(`Orders in '${prev}' status cannot be ${status.toLowerCase()} directly.`);
-        }
-
-        // Release reserved stock back to available immediately
-        for (const item of items) {
-          const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [item.material_id]);
-          if (inv) {
-            const qty = Number(item.quantity);
-            const prevPhys = Number(inv.physical_quantity);
-            const prevRes = Number(inv.reserved_quantity);
-            const nextRes = Math.max(0, Number((prevRes - qty).toFixed(4)));
-            dbQuery.run(
-              `UPDATE central_inventory SET reserved_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`,
-              [nextRes, item.material_id]
-            );
-            dbQuery.run(
-              `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason)
-               VALUES (?, 'Reservation released', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [item.material_id, -(prevRes - nextRes), prevPhys, prevPhys, prevRes, nextRes, orderId, order.branch_id, req.user!.name, `${status} ${order.order_number}`]
-            );
-          }
-        }
-
-        dbQuery.run(`UPDATE hq_orders SET status = ?, cancelled_at = CURRENT_TIMESTAMP WHERE id = ?`, [status, orderId]);
-
-        if (status === 'Cancelled') {
-          dbQuery.run(
-            `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message)
-             VALUES ('ADMIN', 'ORDER_CANCELLED', ?, ?, ?)`,
-            [orderId, `${order.order_number} cancelled`, `${order.branch_name} cancelled this order; reserved stock was released.`]
-          );
-        } else {
-          dbQuery.run(
-            `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message)
-             VALUES ('BRANCH', ?, 'ORDER_REJECTED', ?, ?, ?)`,
-            [order.branch_id, orderId, `${order.order_number} rejected`, notes ? `Reason: ${notes}` : 'Main Admin rejected this order and released stock.']
-          );
-        }
+      if (status === 'Dispatched') settleStock(order, 'dispatch', actor, `Dispatched ${order.order_number}`);
+      if (status === 'Cancelled' || status === 'Rejected') {
+        settleStock(order, 'release', actor, `${status} ${order.order_number}`);
       }
 
+      dbQuery.run(`UPDATE hq_orders SET status = ?, ${STATUS_TIMESTAMP[status]} = CURRENT_TIMESTAMP WHERE id = ?`, [status, orderId]);
+      if (status === 'Delivered') {
+        dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
+      }
       dbQuery.run(
-        `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes)
-         VALUES (?, ?, ?, ?, ?)`,
-        [orderId, prev, status, req.user!.name, (notes || '').trim() || `Status updated to ${status}`]
+        `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, ?, ?, ?, ?)`,
+        [orderId, prev, status, actor, notes]
       );
 
-      const resOrder = dbQuery.get(
-        `SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location
-         FROM hq_orders o JOIN hq_branches b ON o.branch_id = b.id WHERE o.id = ?`,
-        [orderId]
-      );
-      return hydrateOrders([resOrder])[0];
+      // Tell the other side what happened
+      const num = order.order_number;
+      const suffix = notes ? ` Note: ${notes}` : '';
+      if (role === 'BRANCH') {
+        if (status === 'Delivered') {
+          notifyAdmin('ORDER_DELIVERED', `${num} delivered`, `${order.branch_name} confirmed receipt.`, { orderId });
+        } else {
+          notifyAdmin('ORDER_CANCELLED', `${num} cancelled`, `${order.branch_name} cancelled this order. Its reserved stock is available again.`, { orderId });
+        }
+      } else {
+        const messages: Partial<Record<OrderStatus, [string, string, string]>> = {
+          Approved: ['ORDER_APPROVED', `${num} approved`, `Your order is approved and queued for packing.${suffix}`],
+          Preparing: ['ORDER_PREPARING', `${num} is being packed`, `The warehouse is packing your ingredients.${suffix}`],
+          Dispatched: ['ORDER_DISPATCHED', `${num} is on the way`, `Confirm receipt when it reaches your cart.${suffix}`],
+          Delivered: ['ORDER_DELIVERED', `${num} marked delivered`, `The Main Admin marked this order as delivered.${suffix}`],
+          Rejected: ['ORDER_REJECTED', `${num} rejected`, `Reason: ${notes}`],
+        };
+        const [type, title, message] = messages[status]!;
+        notifyBranch(order.branch_id, type, orderId, title, message);
+      }
+
+      return loadOrder(orderId);
     });
 
-    broadcastEvent('inventory:updated', { order_id: orderId, status });
-    broadcastEvent('order:updated', { order_id: orderId, status, branch_id: updatedOrder.branch_id });
-    broadcastEvent('notification:created', { order_id: orderId });
+    const target = { branchId: updatedOrder.branch_id };
+    if (['Dispatched', 'Cancelled', 'Rejected'].includes(status)) broadcastEvent('inventory:updated', { action: status });
+    broadcastEvent('order:updated', { order_id: orderId, status, branch_id: updatedOrder.branch_id }, target);
+    broadcastEvent('notification:created', {}, target);
 
     return res.json(updatedOrder);
-  } catch (err: any) {
-    return res.status(err.status || 400).json({ error: err.message || 'Failed to update order status' });
+  } catch (err) {
+    return sendError(res, err, 'Failed to update order status');
   }
 });
 
