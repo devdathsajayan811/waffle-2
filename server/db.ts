@@ -1,0 +1,1286 @@
+import initSqlJs, { Database } from 'sql.js';
+import bcrypt from 'bcryptjs';
+import path from 'path';
+import fs from 'fs';
+import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
+
+const serverDir =
+  typeof __dirname !== 'undefined'
+    ? __dirname
+    : typeof import.meta !== 'undefined' && import.meta.url
+      ? path.dirname(fileURLToPath(import.meta.url))
+      : path.resolve(process.cwd(), 'server');
+
+const isVercel = !!(process.env.VERCEL || process.env.NOW_BUILDER);
+const dbPath = isVercel ? '/tmp/waffle_wisk.db' : path.resolve(serverDir, '../waffle_wisk.db');
+const uploadsDir = isVercel ? '/tmp/uploads' : path.resolve(serverDir, '../uploads');
+
+if (!fs.existsSync(uploadsDir)) {
+  try {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  } catch (e) {
+    console.warn('Could not create uploads dir:', e);
+  }
+}
+
+let dbInstance: Database | null = null;
+let inTransaction = false;
+
+export function saveDb() {
+  if (dbInstance && !inTransaction) {
+    try {
+      const data = dbInstance.export();
+      const buffer = Buffer.from(data);
+      fs.writeFileSync(dbPath, buffer);
+    } catch (err) {
+      console.warn('Database save skipped or failed:', err);
+    }
+  }
+}
+
+export async function getDb(): Promise<Database> {
+  if (dbInstance) return dbInstance;
+
+  let SQL: any;
+  try {
+    const wasmPath1 = path.resolve(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm');
+    const wasmPath2 = path.resolve(serverDir, '../node_modules/sql.js/dist/sql-wasm.wasm');
+    let wasmPath3 = '';
+    try {
+      const req = typeof require !== 'undefined' ? require : createRequire(import.meta.url);
+      wasmPath3 = req.resolve('sql.js/dist/sql-wasm.wasm');
+    } catch {
+      wasmPath3 = '';
+    }
+    let wasmBinary: Buffer | null = null;
+    for (const candidate of [wasmPath1, wasmPath2, wasmPath3]) {
+      if (candidate && fs.existsSync(candidate)) {
+        wasmBinary = fs.readFileSync(candidate);
+        break;
+      }
+    }
+
+    if (wasmBinary) {
+      SQL = await initSqlJs({
+        wasmBinary: wasmBinary.buffer.slice(
+          wasmBinary.byteOffset,
+          wasmBinary.byteOffset + wasmBinary.byteLength
+        ) as ArrayBuffer,
+      });
+    } else {
+      SQL = await initSqlJs({
+        locateFile: (file) => {
+          const wasmPath = path.resolve(process.cwd(), 'node_modules/sql.js/dist', file);
+          if (fs.existsSync(wasmPath)) return wasmPath;
+          return file;
+        },
+      });
+    }
+  } catch (err) {
+    console.warn('initSqlJs wasmBinary failed, trying fallback:', err);
+    SQL = await initSqlJs();
+  }
+
+  const repoDbPath = path.resolve(process.cwd(), 'waffle_wisk.db');
+  const altRepoDbPath = path.resolve(serverDir, '../waffle_wisk.db');
+
+  let fileToLoad: string | null = null;
+  if (fs.existsSync(dbPath)) {
+    fileToLoad = dbPath;
+  } else if (fs.existsSync(repoDbPath)) {
+    fileToLoad = repoDbPath;
+  } else if (fs.existsSync(altRepoDbPath)) {
+    fileToLoad = altRepoDbPath;
+  }
+
+  if (fileToLoad) {
+    try {
+      const filebuffer = fs.readFileSync(fileToLoad);
+      dbInstance = new SQL.Database(filebuffer);
+      if (isVercel && fileToLoad !== dbPath) {
+        try {
+          fs.writeFileSync(dbPath, filebuffer);
+        } catch (e) {
+          console.warn('Could not mirror bundled DB to /tmp:', e);
+        }
+      }
+    } catch (e) {
+      console.warn('Failed reading DB file, creating fresh DB:', e);
+      dbInstance = new SQL.Database();
+    }
+  } else {
+    dbInstance = new SQL.Database();
+  }
+  return dbInstance!;
+}
+
+export const dbQuery = {
+  all(sql: string, params: any[] = []): any[] {
+    if (!dbInstance) throw new Error('Database not initialized');
+    const sqlite = dbInstance;
+    const stmt = sqlite.prepare(sql);
+    stmt.bind(params);
+    const results: any[] = [];
+    while (stmt.step()) {
+      results.push(stmt.getAsObject());
+    }
+    stmt.free();
+    return results;
+  },
+
+  get(sql: string, params: any[] = []): any | undefined {
+    const results = this.all(sql, params);
+    return results.length > 0 ? results[0] : undefined;
+  },
+
+  run(sql: string, params: any[] = []): { lastInsertRowid: number; changes: number } {
+    if (!dbInstance) throw new Error('Database not initialized');
+    const sqlite = dbInstance;
+    sqlite.run(sql, params);
+
+    const res = sqlite.exec('SELECT last_insert_rowid() as id, changes() as cnt');
+    let lastInsertRowid = 0;
+    let changes = 0;
+    if (res && res.length > 0 && res[0].values && res[0].values.length > 0) {
+      lastInsertRowid = Number(res[0].values[0][0]);
+      changes = Number(res[0].values[0][1]);
+    }
+
+    saveDb();
+    return { lastInsertRowid, changes };
+  },
+
+  exec(sql: string) {
+    if (!dbInstance) throw new Error('Database not initialized');
+    dbInstance.exec(sql);
+    saveDb();
+  },
+
+  transaction<T>(fn: () => T): T {
+    if (!dbInstance) throw new Error('Database not initialized');
+    if (inTransaction) {
+      return fn();
+    }
+    inTransaction = true;
+    dbInstance.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      dbInstance.exec('COMMIT');
+      inTransaction = false;
+      saveDb();
+      return result;
+    } catch (err) {
+      try {
+        dbInstance.exec('ROLLBACK');
+      } catch (_rollbackErr) {
+        // Ignore rollback failure
+      }
+      inTransaction = false;
+      throw err;
+    }
+  },
+};
+
+function migrateUsersTableIfNeeded(sqlite: Database) {
+  const tableInfo = dbQuery.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`);
+  if (tableInfo && typeof tableInfo.sql === 'string' && !tableInfo.sql.includes('branch_id')) {
+    console.log('Migrating users table to support 2-role Waffle HQ accounts (ADMIN, BRANCH)...');
+    const existingUsers = dbQuery.all('SELECT * FROM users');
+    sqlite.exec(`
+      DROP TABLE IF EXISTS users_new;
+      CREATE TABLE users_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        username TEXT UNIQUE NOT NULL,
+        phone TEXT,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('ADMIN', 'BRANCH', 'SUPER_ADMIN', 'WAREHOUSE_MANAGER', 'CART_MANAGER', 'CART_EMPLOYEE', 'STAFF')),
+        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'DISABLED')),
+        assigned_cart_id INTEGER,
+        branch_id INTEGER,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        last_login DATETIME
+      );
+    `);
+
+    for (const u of existingUsers) {
+      const nextRole = u.role === 'ADMIN' || u.role === 'SUPER_ADMIN' ? 'ADMIN' : 'BRANCH';
+      sqlite.run(
+        `INSERT INTO users_new (id, name, email, username, phone, password_hash, role, status, assigned_cart_id, branch_id, created_at, last_login)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          u.id,
+          u.name,
+          u.email,
+          u.username,
+          u.phone || '',
+          u.password_hash,
+          nextRole,
+          u.status || 'ACTIVE',
+          u.assigned_cart_id || null,
+          null,
+          u.created_at || new Date().toISOString(),
+          u.last_login || null,
+        ]
+      );
+    }
+
+    sqlite.exec(`
+      DROP TABLE users;
+      ALTER TABLE users_new RENAME TO users;
+    `);
+  }
+}
+
+export async function initDb() {
+  console.log('Initializing Waffle HQ Database Schema...');
+  const sqlite = await getDb();
+
+  sqlite.exec(`
+    -- Users Table (Role A: ADMIN, Role B: BRANCH)
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      username TEXT UNIQUE NOT NULL,
+      phone TEXT,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('ADMIN', 'BRANCH', 'SUPER_ADMIN', 'WAREHOUSE_MANAGER', 'CART_MANAGER', 'CART_EMPLOYEE', 'STAFF')),
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'DISABLED')),
+      assigned_cart_id INTEGER,
+      branch_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      last_login DATETIME
+    );
+  `);
+
+  migrateUsersTableIfNeeded(sqlite);
+
+  sqlite.exec(`
+    -- Legacy & POS Tables (Preserved)
+    CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      slug TEXT NOT NULL UNIQUE,
+      display_order INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sku TEXT UNIQUE,
+      name TEXT NOT NULL,
+      category_id INTEGER NOT NULL REFERENCES categories(id),
+      description TEXT,
+      image_url TEXT,
+      price REAL NOT NULL,
+      discount_price REAL,
+      tax_percent REAL DEFAULT 5.0,
+      stock_quantity INTEGER NOT NULL DEFAULT 0,
+      low_stock_threshold INTEGER NOT NULL DEFAULT 5,
+      unit TEXT DEFAULT 'pcs',
+      availability TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK(availability IN ('AVAILABLE', 'UNAVAILABLE', 'OUT_OF_STOCK')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS price_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      old_price REAL NOT NULL,
+      new_price REAL NOT NULL,
+      updated_by INTEGER NOT NULL REFERENCES users(id),
+      updated_by_name TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS inventory_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      current_quantity REAL NOT NULL DEFAULT 0,
+      unit TEXT NOT NULL,
+      minimum_stock REAL NOT NULL DEFAULT 5,
+      cost_per_unit REAL NOT NULL DEFAULT 0,
+      supplier TEXT,
+      last_restocked DATETIME,
+      expiry_date DATE,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS inventory_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      inventory_item_id INTEGER NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+      type TEXT NOT NULL CHECK(type IN ('IN', 'OUT', 'SALE_DEDUCTION', 'ADJUSTMENT')),
+      quantity REAL NOT NULL,
+      reason TEXT NOT NULL,
+      cost REAL DEFAULT 0,
+      notes TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_by_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_number TEXT UNIQUE NOT NULL,
+      customer_name TEXT DEFAULT 'Walk-in Customer',
+      customer_phone TEXT,
+      notes TEXT,
+      subtotal REAL NOT NULL,
+      discount REAL DEFAULT 0,
+      tax REAL DEFAULT 0,
+      grand_total REAL NOT NULL,
+      payment_method TEXT NOT NULL CHECK(payment_method IN ('CASH', 'UPI', 'CARD', 'OTHER')),
+      payment_status TEXT NOT NULL CHECK(payment_status IN ('PAID', 'PENDING', 'FAILED', 'REFUNDED')),
+      payment_ref TEXT,
+      amount_received REAL,
+      change_returned REAL,
+      staff_id INTEGER NOT NULL REFERENCES users(id),
+      staff_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK(status IN ('COMPLETED', 'HOLD', 'CANCELLED', 'REFUNDED')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_name TEXT NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_price REAL NOT NULL,
+      total_price REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS receipts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      receipt_number TEXT UNIQUE NOT NULL,
+      order_id INTEGER UNIQUE NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      customer_name TEXT,
+      customer_phone TEXT,
+      grand_total REAL NOT NULL,
+      payment_method TEXT NOT NULL,
+      payment_status TEXT NOT NULL,
+      receipt_data_json TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS business_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      business_name TEXT DEFAULT 'Waffle & Whisk',
+      logo_url TEXT DEFAULT '/waffle_logo.png',
+      address TEXT DEFAULT 'Central Kitchen, Food Street Hub, City Center',
+      phone TEXT DEFAULT '+91 98765 43210',
+      email TEXT DEFAULT 'ops@waffleandwhisk.com',
+      gstin TEXT DEFAULT '27AABCT3518Q1ZB',
+      currency_symbol TEXT DEFAULT '₹',
+      receipt_footer TEXT DEFAULT 'Freshly baked, always stocked. Waffle & Whisk!',
+      default_gst_percent REAL DEFAULT 5.0,
+      low_stock_threshold_default INTEGER DEFAULT 5,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      action TEXT NOT NULL,
+      user_id INTEGER REFERENCES users(id),
+      user_name TEXT NOT NULL,
+      user_role TEXT NOT NULL,
+      description TEXT NOT NULL,
+      ip_address TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS material_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      staff_id INTEGER NOT NULL REFERENCES users(id),
+      staff_name TEXT NOT NULL,
+      cart_id INTEGER,
+      cart_number TEXT,
+      material TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      unit TEXT NOT NULL,
+      note TEXT,
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending', 'Approved', 'Completed')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS carts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cart_number TEXT UNIQUE NOT NULL,
+      staff_id INTEGER REFERENCES users(id),
+      staff_name TEXT NOT NULL,
+      customer_name TEXT DEFAULT 'Walk-in Customer',
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'COMPLETED', 'CANCELLED')),
+      total REAL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      completed_at DATETIME
+    );
+
+    CREATE TABLE IF NOT EXISTS cart_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cart_id INTEGER NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      item_name_snapshot TEXT NOT NULL,
+      price_snapshot REAL NOT NULL,
+      quantity INTEGER NOT NULL DEFAULT 1,
+      subtotal REAL NOT NULL
+    );
+
+    -- =================================================================
+    -- WAFFLE & WHISK OPERATIONS SCHEMA (Warehouses, Carts, Raw Materials)
+    -- =================================================================
+
+    CREATE TABLE IF NOT EXISTS stock_locations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL CHECK(type IN ('WAREHOUSE', 'CART')),
+      location_area TEXT NOT NULL,
+      manager_id INTEGER REFERENCES users(id),
+      manager_name TEXT,
+      assigned_staff TEXT,
+      operational_status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(operational_status IN ('ACTIVE', 'MAINTENANCE', 'CLOSED')),
+      last_stock_update DATETIME DEFAULT CURRENT_TIMESTAMP,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      contact_person TEXT,
+      phone TEXT,
+      email TEXT,
+      materials_supplied TEXT,
+      lead_time_days INTEGER DEFAULT 2,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS ingredients (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sku TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      unit TEXT NOT NULL,
+      base_unit TEXT NOT NULL,
+      conversion_factor REAL NOT NULL DEFAULT 1,
+      pack_size REAL DEFAULT 1,
+      pack_label TEXT,
+      min_stock_warehouse REAL NOT NULL DEFAULT 10,
+      min_stock_cart REAL NOT NULL DEFAULT 2,
+      cost_per_unit REAL NOT NULL DEFAULT 0,
+      illustration_key TEXT NOT NULL DEFAULT 'premix',
+      storage_notes TEXT,
+      supplier_id INTEGER REFERENCES suppliers(id),
+      supplier_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS location_inventory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      location_id INTEGER NOT NULL REFERENCES stock_locations(id) ON DELETE CASCADE,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id) ON DELETE CASCADE,
+      quantity REAL NOT NULL DEFAULT 0 CHECK(quantity >= 0),
+      reserved_quantity REAL NOT NULL DEFAULT 0 CHECK(reserved_quantity >= 0),
+      min_stock REAL NOT NULL DEFAULT 2,
+      last_updated DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(location_id, ingredient_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS ingredient_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id) ON DELETE CASCADE,
+      location_id INTEGER NOT NULL REFERENCES stock_locations(id) ON DELETE CASCADE,
+      batch_number TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      remaining_quantity REAL NOT NULL CHECK(remaining_quantity >= 0),
+      unit_cost REAL DEFAULT 0,
+      expiry_date DATE,
+      received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      supplier_id INTEGER REFERENCES suppliers(id),
+      purchase_order_id INTEGER,
+      notes TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id) ON DELETE CASCADE,
+      location_id INTEGER NOT NULL REFERENCES stock_locations(id) ON DELETE CASCADE,
+      batch_id INTEGER REFERENCES ingredient_batches(id),
+      type TEXT NOT NULL CHECK(type IN ('RECEIVE', 'TRANSFER_OUT', 'TRANSFER_IN', 'RESERVE', 'RELEASE', 'CONSUMPTION', 'WASTAGE', 'RECONCILIATION_ADJ', 'ADJUSTMENT')),
+      quantity REAL NOT NULL,
+      unit_cost REAL DEFAULT 0,
+      reference_type TEXT,
+      reference_id INTEGER,
+      reason TEXT NOT NULL,
+      notes TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_by_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transfer_number TEXT UNIQUE NOT NULL,
+      from_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      to_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      request_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'Draft' CHECK(status IN ('Draft', 'Awaiting approval', 'Approved', 'Dispatched', 'Received', 'Cancelled')),
+      notes TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_by_name TEXT,
+      approved_by INTEGER REFERENCES users(id),
+      approved_by_name TEXT,
+      dispatched_at DATETIME,
+      received_by INTEGER REFERENCES users(id),
+      received_by_name TEXT,
+      received_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_transfer_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transfer_id INTEGER NOT NULL REFERENCES stock_transfers(id) ON DELETE CASCADE,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+      quantity REAL NOT NULL CHECK(quantity > 0),
+      unit TEXT NOT NULL,
+      batch_id INTEGER REFERENCES ingredient_batches(id),
+      notes TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_number TEXT UNIQUE NOT NULL,
+      cart_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      requested_by INTEGER REFERENCES users(id),
+      requested_by_name TEXT NOT NULL,
+      urgency TEXT NOT NULL DEFAULT 'Normal' CHECK(urgency IN ('Normal', 'High', 'Urgent')),
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending', 'Partially Approved', 'Approved', 'Rejected', 'Fulfilled')),
+      notes TEXT,
+      reviewed_by INTEGER REFERENCES users(id),
+      reviewed_by_name TEXT,
+      transfer_id INTEGER REFERENCES stock_transfers(id),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_request_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id INTEGER NOT NULL REFERENCES stock_requests(id) ON DELETE CASCADE,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+      requested_qty REAL NOT NULL CHECK(requested_qty > 0),
+      approved_qty REAL DEFAULT 0,
+      unit TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_reconciliations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reconciliation_date DATE NOT NULL,
+      cart_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      submitted_by INTEGER REFERENCES users(id),
+      submitted_by_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'SUBMITTED' CHECK(status IN ('DRAFT', 'SUBMITTED')),
+      notes TEXT,
+      submitted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(reconciliation_date, cart_location_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_reconciliation_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reconciliation_id INTEGER NOT NULL REFERENCES daily_reconciliations(id) ON DELETE CASCADE,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+      opening_stock REAL NOT NULL DEFAULT 0,
+      received_stock REAL NOT NULL DEFAULT 0,
+      transferred_out_stock REAL NOT NULL DEFAULT 0,
+      consumed_stock REAL NOT NULL DEFAULT 0,
+      wastage_stock REAL NOT NULL DEFAULT 0,
+      expected_closing REAL NOT NULL DEFAULT 0,
+      actual_closing REAL NOT NULL DEFAULT 0,
+      variance REAL NOT NULL DEFAULT 0,
+      explanation TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS recipes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      menu_item_name TEXT NOT NULL,
+      sku TEXT UNIQUE NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Signature Waffles',
+      selling_price REAL NOT NULL DEFAULT 120,
+      description TEXT,
+      illustration_key TEXT DEFAULT 'golden-waffle',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS recipe_ingredients (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id) ON DELETE CASCADE,
+      quantity REAL NOT NULL CHECK(quantity > 0),
+      unit TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS consumption_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cart_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      recipe_id INTEGER NOT NULL REFERENCES recipes(id),
+      menu_item_name TEXT NOT NULL,
+      portions_sold INTEGER NOT NULL CHECK(portions_sold > 0),
+      deductions_json TEXT NOT NULL,
+      idempotency_key TEXT UNIQUE,
+      recorded_by INTEGER REFERENCES users(id),
+      recorded_by_name TEXT NOT NULL,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS wastage_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+      cart_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      batch_id INTEGER REFERENCES ingredient_batches(id),
+      quantity REAL NOT NULL CHECK(quantity > 0),
+      unit TEXT NOT NULL,
+      estimated_cost REAL NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL,
+      notes TEXT,
+      image_url TEXT,
+      recorded_by INTEGER REFERENCES users(id),
+      recorded_by_name TEXT NOT NULL,
+      wastage_date DATE NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS purchase_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      po_number TEXT UNIQUE NOT NULL,
+      supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+      destination_location_id INTEGER NOT NULL REFERENCES stock_locations(id),
+      status TEXT NOT NULL DEFAULT 'Draft' CHECK(status IN ('Draft', 'Ordered', 'Partially Received', 'Received', 'Cancelled')),
+      total_cost REAL NOT NULL DEFAULT 0,
+      expected_date DATE,
+      notes TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_by_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS purchase_order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      po_id INTEGER NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+      ingredient_id INTEGER NOT NULL REFERENCES ingredients(id),
+      ordered_qty REAL NOT NULL CHECK(ordered_qty > 0),
+      received_qty REAL NOT NULL DEFAULT 0,
+      unit TEXT NOT NULL,
+      unit_cost REAL NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id),
+      target_role TEXT,
+      type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      link TEXT,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- =================================================================
+    -- WAFFLE HQ: SHARED CENTRAL INVENTORY & BRANCH ORDERING SCHEMA
+    -- =================================================================
+
+    CREATE TABLE IF NOT EXISTS hq_branches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      location TEXT NOT NULL,
+      contact_person TEXT NOT NULL,
+      phone TEXT,
+      status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active', 'Inactive')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_materials (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sku TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      description TEXT,
+      image_path TEXT NOT NULL DEFAULT '/assets/premix.jpg',
+      unit TEXT NOT NULL,
+      quantity_increment REAL NOT NULL DEFAULT 1,
+      low_stock_threshold REAL NOT NULL DEFAULT 5,
+      internal_cost REAL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS central_inventory (
+      material_id INTEGER PRIMARY KEY REFERENCES hq_materials(id) ON DELETE CASCADE,
+      physical_quantity REAL NOT NULL DEFAULT 0 CHECK(physical_quantity >= 0),
+      reserved_quantity REAL NOT NULL DEFAULT 0 CHECK(reserved_quantity >= 0),
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      CHECK(reserved_quantity <= physical_quantity)
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_number TEXT UNIQUE NOT NULL,
+      branch_id INTEGER NOT NULL REFERENCES hq_branches(id),
+      requested_by_user_id INTEGER REFERENCES users(id),
+      requested_by_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Order Placed' CHECK(status IN (
+        'Order Placed', 'Approved', 'Preparing', 'Dispatched', 'Delivered', 'Cancelled', 'Rejected'
+      )),
+      notes TEXT,
+      idempotency_key TEXT UNIQUE,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      approved_at DATETIME,
+      preparing_at DATETIME,
+      dispatched_at DATETIME,
+      delivered_at DATETIME,
+      delivered_by_name TEXT,
+      cancelled_at DATETIME
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL REFERENCES hq_orders(id) ON DELETE CASCADE,
+      material_id INTEGER NOT NULL REFERENCES hq_materials(id),
+      material_name_snapshot TEXT NOT NULL,
+      image_path_snapshot TEXT,
+      quantity REAL NOT NULL CHECK(quantity > 0),
+      unit_snapshot TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_order_status_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL REFERENCES hq_orders(id) ON DELETE CASCADE,
+      previous_status TEXT,
+      updated_status TEXT NOT NULL,
+      updated_by TEXT NOT NULL,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_stock_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      material_id INTEGER NOT NULL REFERENCES hq_materials(id) ON DELETE CASCADE,
+      transaction_type TEXT NOT NULL CHECK(transaction_type IN (
+        'Stock added', 'Stock adjusted', 'Stock reserved', 'Reservation released', 'Stock dispatched', 'Stock returned'
+      )),
+      physical_delta REAL NOT NULL DEFAULT 0,
+      reserved_delta REAL NOT NULL DEFAULT 0,
+      previous_physical REAL NOT NULL DEFAULT 0,
+      updated_physical REAL NOT NULL DEFAULT 0,
+      previous_reserved REAL NOT NULL DEFAULT 0,
+      updated_reserved REAL NOT NULL DEFAULT 0,
+      order_id INTEGER REFERENCES hq_orders(id),
+      branch_id INTEGER REFERENCES hq_branches(id),
+      responsible_account TEXT NOT NULL,
+      reason TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipient_role TEXT NOT NULL CHECK(recipient_role IN ('ADMIN', 'BRANCH')),
+      recipient_branch_id INTEGER REFERENCES hq_branches(id),
+      type TEXT NOT NULL,
+      related_order_id INTEGER,
+      related_material_id INTEGER,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  saveDb();
+  seedData();
+  seedHqData();
+}
+
+function seedData() {
+  const userRes = dbQuery.get('SELECT count(*) as count FROM users');
+  const userCount = userRes ? Number(userRes.count) : 0;
+
+  if (userCount === 0) {
+    console.log('Seeding base users & POS tables...');
+    const adminPasswordHash = bcrypt.hashSync('admin123', 10);
+    const staffPasswordHash = bcrypt.hashSync('staff123', 10);
+
+    const adminRes = dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Aarav Mehta', 'admin@wafflewisk.com', 'admin', '+91 98765 00001', adminPasswordHash, 'SUPER_ADMIN', 'ACTIVE']
+    );
+    const adminId = adminRes.lastInsertRowid;
+
+    dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Priya Sharma', 'staff@wafflewisk.com', 'staff', '+91 98765 00002', staffPasswordHash, 'CART_EMPLOYEE', 'ACTIVE']
+    );
+
+    dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Rahul Verma', 'rahul@wafflewisk.com', 'rahul', '+91 98765 00003', staffPasswordHash, 'CART_EMPLOYEE', 'ACTIVE']
+    );
+
+    dbQuery.run(`
+      INSERT OR REPLACE INTO business_settings (id, business_name, logo_url, address, phone, email, gstin, currency_symbol, receipt_footer, default_gst_percent, low_stock_threshold_default)
+      VALUES (1, 'Waffle & Whisk', '/waffle_logo.png', 'Central Kitchen, Food Street Hub, City Center', '+91 98765 43210', 'ops@waffleandwhisk.com', '27AABCT3518Q1ZB', '₹', 'Freshly baked, always stocked. Waffle & Whisk!', 5.0, 5)
+    `);
+
+    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Classic Waffles', 'classic-waffles', 1]);
+    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Chocolate Waffles', 'chocolate-waffles', 2]);
+    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Fruit Waffles', 'fruit-waffles', 3]);
+    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Drinks', 'drinks', 4]);
+
+    const sqlProd = `INSERT INTO products (sku, name, category_id, description, image_url, price, discount_price, tax_percent, stock_quantity, low_stock_threshold, unit, availability) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    dbQuery.run(sqlProd, ['WFL-001', 'Classic Belgian Waffle', 1, 'Golden crispy waffle dusted with icing sugar and butter.', '/illustrations/golden-waffle.jpg', 99, null, 5.0, 45, 5, 'plate', 'AVAILABLE']);
+    dbQuery.run(sqlProd, ['WFL-002', 'Double Chocolate Waffle', 2, 'Rich chocolate waffle loaded with dark & milk chocolate drizzle.', '/illustrations/waffle-chocolate.jpg', 129, 119, 5.0, 30, 5, 'plate', 'AVAILABLE']);
+    dbQuery.run(sqlProd, ['WFL-003', 'Strawberry Delight Waffle', 3, 'Fresh strawberry slices on vanilla waffle with strawberry glaze.', '/illustrations/strawberry-topping.jpg', 149, null, 5.0, 12, 5, 'plate', 'AVAILABLE']);
+
+    dbQuery.run(
+      `INSERT INTO audit_logs (action, user_id, user_name, user_role, description) VALUES (?, ?, ?, ?, ?)`,
+      ['SYSTEM_INIT', adminId, 'Aarav Mehta', 'SUPER_ADMIN', 'Initialized Waffle & Whisk operations system.']
+    );
+  }
+
+  // Ensure business_settings displays clean Waffle & Whisk identity & valid logo path
+  dbQuery.run(
+    `UPDATE business_settings SET business_name = 'Waffle & Whisk', logo_url = '/waffle_logo.png' WHERE id = 1 AND (business_name = 'Waffle Wisk Cart' OR logo_url = '')`
+  );
+
+  // Ensure Warehouse Manager & Cart Manager demo accounts exist
+  const whHash = bcrypt.hashSync('warehouse123', 10);
+  const cmHash = bcrypt.hashSync('manager123', 10);
+  if (!dbQuery.get('SELECT id FROM users WHERE username = ?', ['warehouse'])) {
+    dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Kabir Nair', 'warehouse@waffleandwhisk.com', 'warehouse', '+91 98765 00004', whHash, 'WAREHOUSE_MANAGER', 'ACTIVE']
+    );
+  }
+  if (!dbQuery.get('SELECT id FROM users WHERE username = ?', ['manager'])) {
+    dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Meera Joshi', 'manager@waffleandwhisk.com', 'manager', '+91 98765 00005', cmHash, 'CART_MANAGER', 'ACTIVE']
+    );
+  }
+
+  // Seed Operations Data (Locations, Suppliers, Ingredients, Batches, Transfers, Requests, Recipes, Wastage)
+  const locCount = Number(dbQuery.get('SELECT count(*) as count FROM stock_locations')?.count || 0);
+  if (locCount === 0) {
+    console.log('Seeding Waffle & Whisk operations data...');
+    const adminUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['admin']) || { id: 1, name: 'Aarav Mehta' };
+    const whUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['warehouse']) || adminUser;
+    const cmUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['manager']) || adminUser;
+    const staffUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['staff']) || adminUser;
+    const rahulUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['rahul']) || staffUser;
+
+    // 1. Locations: 1 Central Stockroom + 4 Physical Carts
+    const whRes = dbQuery.run(
+      `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
+       VALUES (?, ?, 'WAREHOUSE', ?, ?, ?, ?, 'ACTIVE')`,
+      ['WH-CENTRAL', 'Central Ingredient Stockroom', 'Industrial Hub, Sector 4', whUser.id, whUser.name, 'Kabir Nair, Dispatch Team']
+    );
+    const whId = whRes.lastInsertRowid;
+
+    const c1Res = dbQuery.run(
+      `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
+       VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
+      ['WW-CART-01', 'Food Street Kiosk #1', 'Stall #14, Food Street', cmUser.id, cmUser.name, 'Priya Sharma, Meera Joshi']
+    );
+    const c1Id = c1Res.lastInsertRowid;
+
+    const c2Res = dbQuery.run(
+      `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
+       VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
+      ['WW-CART-02', 'Riverside Express Cart #2', 'Promenade Deck B', cmUser.id, cmUser.name, 'Rahul Verma']
+    );
+    const c2Id = c2Res.lastInsertRowid;
+
+    const c3Res = dbQuery.run(
+      `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
+       VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
+      ['WW-CART-03', 'Campus Plaza Cart #3', 'University South Gate', cmUser.id, cmUser.name, 'Priya Sharma']
+    );
+    const c3Id = c3Res.lastInsertRowid;
+
+    const c4Res = dbQuery.run(
+      `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
+       VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
+      ['WW-CART-04', 'Mall Atrium Cart #4', 'Orion Galleria Ground', cmUser.id, cmUser.name, 'Rahul Verma']
+    );
+    const c4Id = c4Res.lastInsertRowid;
+
+    // Assign cart IDs to cart manager & staff
+    dbQuery.run('UPDATE users SET assigned_cart_id = ? WHERE id IN (?, ?)', [c1Id, cmUser.id, staffUser.id]);
+    dbQuery.run('UPDATE users SET assigned_cart_id = ? WHERE id = ?', [c2Id, rahulUser.id]);
+
+    // 2. Suppliers
+    const s1 = dbQuery.run(
+      `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Golden Bake Supplies', 'Rohan Kulkarni', '+91 98201 11223', 'orders@goldenbake.in', 'Waffle Premix, Refined Flour, Sugar', 2, 'Reliable bulk dry goods vendor, morning deliveries before 9 AM.']
+    ).lastInsertRowid;
+
+    const s2 = dbQuery.run(
+      `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['Dairy Fresh India', 'Anjali Menon', '+91 98201 44556', 'dispatch@dairyfresh.in', 'Fresh Whole Milk, Unsalted Butter, Vanilla Ice Cream, Eggs', 1, 'Chilled van delivery daily at 7:00 AM.']
+    ).lastInsertRowid;
+
+    const s3 = dbQuery.run(
+      `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['ChocoCraft Artisanal', 'Siddharth Rao', '+91 98201 77889', 'supply@chococraft.co', 'Dark Chocolate Sauce, Strawberry Topping, Maple Syrup', 3, 'Minimum order 10 bottles per SKU.']
+    ).lastInsertRowid;
+
+    const s4 = dbQuery.run(
+      `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['EcoPack Solutions', 'Neha Desai', '+91 98201 99001', 'hello@ecopack.in', 'Waffle Clamshell Boxes, Paper Cups, Wooden Cutlery, Napkins', 2, '100% compostable food-grade packaging.']
+    ).lastInsertRowid;
+
+    // 3. Raw Materials / Ingredients (covering all 10 categories)
+    const ingList = [
+      { sku: 'WW-ING-01', name: 'Belgian Waffle Premix', cat: 'Waffle ingredients', unit: 'kg', base: 'g', factor: 1000, pack: 5, packLabel: '5kg bag', whMin: 20, cartMin: 4, cost: 190, ill: 'premix', notes: 'Store sealed in cool dry shelf', supId: s1, supName: 'Golden Bake Supplies', whQty: 48, c1: 7.5, c2: 2.5, c3: 5.0, c4: 6.0, expDays: 140 },
+      { sku: 'WW-ING-02', name: 'Artisanal Pastry Flour', cat: 'Waffle ingredients', unit: 'kg', base: 'g', factor: 1000, pack: 10, packLabel: '10kg sack', whMin: 15, cartMin: 3, cost: 65, ill: 'flour', notes: 'Keep off floor on pallet', supId: s1, supName: 'Golden Bake Supplies', whQty: 35, c1: 5.0, c2: 4.0, c3: 1.8, c4: 4.5, expDays: 180 },
+      { sku: 'WW-ING-03', name: 'Fresh Whole Milk', cat: 'Dairy products', unit: 'L', base: 'ml', factor: 1000, pack: 1, packLabel: '1L carton', whMin: 18, cartMin: 4, cost: 68, ill: 'milk', notes: 'Refrigerate at 2–4°C strictly', supId: s2, supName: 'Dairy Fresh India', whQty: 26, c1: 6.0, c2: 3.0, c3: 5.0, c4: 7.0, expDays: 3 },
+      { sku: 'WW-ING-04', name: 'Cultured Unsalted Butter', cat: 'Dairy products', unit: 'kg', base: 'g', factor: 1000, pack: 0.5, packLabel: '500g block', whMin: 10, cartMin: 2, cost: 520, ill: 'butter', notes: 'Keep chilled; melt in small batches', supId: s2, supName: 'Dairy Fresh India', whQty: 14, c1: 3.5, c2: 1.5, c3: 2.5, c4: 3.0, expDays: 18 },
+      { sku: 'WW-ING-05', name: 'Farm Fresh Eggs', cat: 'Dairy products', unit: 'trays', base: 'unit', factor: 30, pack: 1, packLabel: '30-egg tray', whMin: 8, cartMin: 2, cost: 210, ill: 'eggs', notes: 'FEFO rotation required', supId: s2, supName: 'Dairy Fresh India', whQty: 15, c1: 3, c2: 2, c3: 2.5, c4: 3, expDays: 6 },
+      { sku: 'WW-ING-06', name: 'Belgian Dark Chocolate Sauce', cat: 'Chocolate and spreads', unit: 'L', base: 'ml', factor: 1000, pack: 1, packLabel: '1L squeeze bottle', whMin: 12, cartMin: 3, cost: 340, ill: 'chocolate-sauce', notes: 'Keep warm in bain-marie during shift', supId: s3, supName: 'ChocoCraft Artisanal', whQty: 22, c1: 4.5, c2: 1.8, c3: 0, c4: 4.0, expDays: 95 },
+      { sku: 'WW-ING-07', name: 'Ruby Strawberry Compote', cat: 'Fruits', unit: 'kg', base: 'g', factor: 1000, pack: 1, packLabel: '1kg jar', whMin: 8, cartMin: 2, cost: 290, ill: 'strawberry-topping', notes: 'Refrigerate after opening', supId: s3, supName: 'ChocoCraft Artisanal', whQty: 14, c1: 2.5, c2: 2.0, c3: 1.2, c4: 3.0, expDays: 10 },
+      { sku: 'WW-ING-08', name: 'Pure Amber Maple Syrup', cat: 'Toppings and syrups', unit: 'L', base: 'ml', factor: 1000, pack: 1, packLabel: '1L jug', whMin: 8, cartMin: 2, cost: 480, ill: 'maple-syrup', notes: 'Seal tightly after pouring', supId: s3, supName: 'ChocoCraft Artisanal', whQty: 12, c1: 2.8, c2: 1.5, c3: 2.2, c4: 2.5, expDays: 240 },
+      { sku: 'WW-ING-09', name: 'Madagascar Vanilla Ice Cream', cat: 'Frozen ingredients', unit: 'tubs', base: 'ml', factor: 4000, pack: 1, packLabel: '4L tub', whMin: 6, cartMin: 1.5, cost: 640, ill: 'ice-cream', notes: 'Store at -18°C freezer', supId: s2, supName: 'Dairy Fresh India', whQty: 11, c1: 2.5, c2: 2.0, c3: 1.5, c4: 2.0, expDays: 60 },
+      { sku: 'WW-ING-10', name: 'Fine Icing & Castor Sugar', cat: 'Other consumables', unit: 'kg', base: 'g', factor: 1000, pack: 2, packLabel: '2kg jar', whMin: 10, cartMin: 2, cost: 75, ill: 'sugar-jar', notes: 'Moisture-free airtight jar', supId: s1, supName: 'Golden Bake Supplies', whQty: 24, c1: 3.0, c2: 2.5, c3: 2.0, c4: 3.5, expDays: 300 },
+      { sku: 'WW-ING-11', name: 'Disposable Waffle Clamshell Box', cat: 'Packaging', unit: 'packs', base: 'unit', factor: 50, pack: 1, packLabel: '50-box pack', whMin: 16, cartMin: 3, cost: 240, ill: 'waffle-packaging', notes: 'Stack dry away from steam', supId: s4, supName: 'EcoPack Solutions', whQty: 38, c1: 5, c2: 2, c3: 4, c4: 5, expDays: null },
+      { sku: 'WW-ING-12', name: 'Cold Brew & Shake Paper Cups', cat: 'Beverages', unit: 'packs', base: 'unit', factor: 50, pack: 1, packLabel: '50-cup sleeve', whMin: 12, cartMin: 2, cost: 185, ill: 'paper-cups', notes: 'Includes dome lids', supId: s4, supName: 'EcoPack Solutions', whQty: 28, c1: 4, c2: 3, c3: 3, c4: 4, expDays: null },
+      { sku: 'WW-ING-13', name: 'Birchwood Spoons & Forks', cat: 'Packaging', unit: 'packs', base: 'unit', factor: 100, pack: 1, packLabel: '100-pc bundle', whMin: 14, cartMin: 2, cost: 130, ill: 'cutlery', notes: 'Food-grade biodegradable wood', supId: s4, supName: 'EcoPack Solutions', whQty: 32, c1: 4, c2: 3, c3: 3, c4: 4, expDays: null },
+      { sku: 'WW-ING-14', name: '2-Ply Café Serviette Napkins', cat: 'Cleaning supplies', unit: 'packs', base: 'unit', factor: 100, pack: 1, packLabel: '100-sheet pack', whMin: 15, cartMin: 3, cost: 60, ill: 'napkins', notes: 'Include sanitizer wipes at station', supId: s4, supName: 'EcoPack Solutions', whQty: 40, c1: 6, c2: 4, c3: 3, c4: 5, expDays: null },
+    ];
+
+    const today = new Date();
+    const ingIds: Record<string, number> = {};
+
+    for (const item of ingList) {
+      const res = dbQuery.run(
+        `INSERT INTO ingredients (sku, name, category, unit, base_unit, conversion_factor, pack_size, pack_label, min_stock_warehouse, min_stock_cart, cost_per_unit, illustration_key, storage_notes, supplier_id, supplier_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [item.sku, item.name, item.cat, item.unit, item.base, item.factor, item.pack, item.packLabel, item.whMin, item.cartMin, item.cost, item.ill, item.notes, item.supId, item.supName]
+      );
+      const ingId = res.lastInsertRowid;
+      ingIds[item.sku] = ingId;
+
+      // Location inventory for warehouse and 4 carts
+      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [whId, ingId, item.whQty, item.whMin]);
+      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c1Id, ingId, item.c1, item.cartMin]);
+      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c2Id, ingId, item.c2, item.cartMin]);
+      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c3Id, ingId, item.c3, item.cartMin]);
+      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c4Id, ingId, item.c4, item.cartMin]);
+
+      // Batch record
+      const expStr = item.expDays !== null ? new Date(today.getTime() + item.expDays * 86400000).toISOString().slice(0, 10) : null;
+      const batchNo = `BCH-${item.sku.slice(-2)}-2612`;
+      dbQuery.run(
+        `INSERT INTO ingredient_batches (ingredient_id, location_id, batch_number, quantity, remaining_quantity, unit_cost, expiry_date, supplier_id, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [ingId, whId, batchNo, item.whQty, item.whQty, item.cost, expStr, item.supId, 'Primary stockroom lot']
+      );
+    }
+
+    // Reserve 2 L of Dark Chocolate Sauce in WH for an approved transfer (demo!)
+    dbQuery.run(`UPDATE location_inventory SET reserved_quantity = 2 WHERE location_id = ? AND ingredient_id = ?`, [whId, ingIds['WW-ING-06']]);
+
+    // 4. Seed Stock Requests
+    const trRes = dbQuery.run(
+      `INSERT INTO stock_transfers (transfer_number, from_location_id, to_location_id, request_id, status, notes, created_by, created_by_name, approved_by, approved_by_name)
+       VALUES (?, ?, ?, ?, 'Approved', ?, ?, ?, ?, ?)`,
+      ['TRF-2601', whId, c3Id, 1, 'Urgent replenishment for Campus Plaza Cart #3', whUser.id, whUser.name, whUser.id, whUser.name]
+    );
+    const tr1Id = trRes.lastInsertRowid;
+    dbQuery.run(
+      `INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit, notes) VALUES (?, ?, ?, ?, ?)`,
+      [tr1Id, ingIds['WW-ING-06'], 2, 'L', 'Dark chocolate sauce out of stock at Cart #3']
+    );
+
+    const req1Res = dbQuery.run(
+      `INSERT INTO stock_requests (request_number, cart_location_id, requested_by, requested_by_name, urgency, status, notes, reviewed_by, reviewed_by_name, transfer_id)
+       VALUES (?, ?, ?, ?, 'Urgent', 'Approved', ?, ?, ?, ?)`,
+      ['REQ-401', c3Id, staffUser.id, staffUser.name, 'Completely out of dark chocolate sauce before evening rush', whUser.id, whUser.name, tr1Id]
+    );
+    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 2, 'L')`, [req1Res.lastInsertRowid, ingIds['WW-ING-06']]);
+    dbQuery.run(`UPDATE stock_transfers SET request_id = ? WHERE id = ?`, [req1Res.lastInsertRowid, tr1Id]);
+
+    const req2Res = dbQuery.run(
+      `INSERT INTO stock_requests (request_number, cart_location_id, requested_by, requested_by_name, urgency, status, notes)
+       VALUES (?, ?, ?, ?, 'High', 'Pending', ?)`,
+      ['REQ-402', c2Id, rahulUser.id, rahulUser.name, 'Weekend crowd expected at Riverside Promenade']
+    );
+    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 5, 0, 'kg')`, [req2Res.lastInsertRowid, ingIds['WW-ING-01']]);
+    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 3, 0, 'L')`, [req2Res.lastInsertRowid, ingIds['WW-ING-03']]);
+    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 4, 0, 'packs')`, [req2Res.lastInsertRowid, ingIds['WW-ING-11']]);
+
+    const req3Res = dbQuery.run(
+      `INSERT INTO stock_requests (request_number, cart_location_id, requested_by, requested_by_name, urgency, status, notes)
+       VALUES (?, ?, ?, ?, 'Normal', 'Pending', ?)`,
+      ['REQ-403', c1Id, cmUser.id, cmUser.name, 'Regular mid-week fruit compote & butter top-up']
+    );
+    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 0, 'kg')`, [req3Res.lastInsertRowid, ingIds['WW-ING-07']]);
+    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 0, 'kg')`, [req3Res.lastInsertRowid, ingIds['WW-ING-04']]);
+
+    // Also add a completed transfer
+    const tr2Res = dbQuery.run(
+      `INSERT INTO stock_transfers (transfer_number, from_location_id, to_location_id, status, notes, created_by, created_by_name, approved_by, approved_by_name, dispatched_at, received_by, received_by_name, received_at)
+       VALUES (?, ?, ?, 'Received', ?, ?, ?, ?, ?, datetime('now', '-1 day'), ?, ?, datetime('now', '-22 hours'))`,
+      ['TRF-2600', whId, c4Id, 'Morning dispatch to Mall Atrium Cart #4', whUser.id, whUser.name, whUser.id, whUser.name, rahulUser.id, rahulUser.name]
+    );
+    dbQuery.run(`INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit) VALUES (?, ?, 4, 'kg')`, [tr2Res.lastInsertRowid, ingIds['WW-ING-01']]);
+    dbQuery.run(`INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit) VALUES (?, ?, 4, 'L')`, [tr2Res.lastInsertRowid, ingIds['WW-ING-03']]);
+
+    // 5. Seed Recipes (with g/ml/unit -> converts automatically to kg/L/packs!)
+    const r1 = dbQuery.run(
+      `INSERT INTO recipes (menu_item_name, sku, category, selling_price, description, illustration_key) VALUES (?, ?, ?, ?, ?, ?)`,
+      ['Classic Belgian Waffle', 'RCP-BELGIAN', 'Classic Waffles', 119, 'Crispy golden waffle brushed with cultured butter and maple drizzle.', 'golden-waffle']
+    ).lastInsertRowid;
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r1, ingIds['WW-ING-01']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 60, 'ml')`, [r1, ingIds['WW-ING-03']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 15, 'g')`, [r1, ingIds['WW-ING-04']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 20, 'ml')`, [r1, ingIds['WW-ING-08']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r1, ingIds['WW-ING-11']]);
+
+    const r2 = dbQuery.run(
+      `INSERT INTO recipes (menu_item_name, sku, category, selling_price, description, illustration_key) VALUES (?, ?, ?, ?, ?, ?)`,
+      ['Chocolate Overload Waffle', 'RCP-CHOCO', 'Chocolate Waffles', 149, 'Warm Belgian waffle generously drizzled with dark chocolate sauce.', 'waffle-chocolate']
+    ).lastInsertRowid;
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r2, ingIds['WW-ING-01']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 50, 'ml')`, [r2, ingIds['WW-ING-03']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 10, 'g')`, [r2, ingIds['WW-ING-04']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 35, 'ml')`, [r2, ingIds['WW-ING-06']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r2, ingIds['WW-ING-11']]);
+
+    const r3 = dbQuery.run(
+      `INSERT INTO recipes (menu_item_name, sku, category, selling_price, description, illustration_key) VALUES (?, ?, ?, ?, ?, ?)`,
+      ['Strawberry Sundae Waffle', 'RCP-BERRY', 'Fruit Waffles', 179, 'Topped with ruby strawberry compote and vanilla ice cream scoop.', 'strawberry-topping']
+    ).lastInsertRowid;
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r3, ingIds['WW-ING-01']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 50, 'ml')`, [r3, ingIds['WW-ING-03']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 40, 'g')`, [r3, ingIds['WW-ING-07']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 120, 'ml')`, [r3, ingIds['WW-ING-09']]);
+    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r3, ingIds['WW-ING-11']]);
+
+    // 6. Seed 7 days of historical stock movements & consumption for real interactive charts
+    const dayOffsets = [6, 5, 4, 3, 2, 1, 0];
+    const cartCycle = [c1Id, c2Id, c3Id, c4Id];
+    for (const dOff of dayOffsets) {
+      const dStr = new Date(today.getTime() - dOff * 86400000).toISOString().slice(0, 10);
+      for (const cId of cartCycle) {
+        const premixQty = Number((1.2 + ((dOff + cId) % 3) * 0.45).toFixed(2));
+        const milkQty = Number((0.9 + ((dOff + cId) % 2) * 0.4).toFixed(2));
+        const chocoQty = Number((0.5 + ((dOff + cId) % 3) * 0.25).toFixed(2));
+        dbQuery.run(
+          `INSERT INTO stock_movements (ingredient_id, location_id, type, quantity, unit_cost, reason, notes, created_by, created_by_name, created_at)
+           VALUES (?, ?, 'CONSUMPTION', ?, ?, 'Daily Waffle Prep', 'Auto recipe deduction', ?, ?, ?)`,
+          [ingIds['WW-ING-01'], cId, premixQty, 190, staffUser.id, staffUser.name, `${dStr} 15:30:00`]
+        );
+        dbQuery.run(
+          `INSERT INTO stock_movements (ingredient_id, location_id, type, quantity, unit_cost, reason, notes, created_by, created_by_name, created_at)
+           VALUES (?, ?, 'CONSUMPTION', ?, ?, 'Daily Waffle Prep', 'Auto recipe deduction', ?, ?, ?)`,
+          [ingIds['WW-ING-03'], cId, milkQty, 68, staffUser.id, staffUser.name, `${dStr} 16:00:00`]
+        );
+        dbQuery.run(
+          `INSERT INTO stock_movements (ingredient_id, location_id, type, quantity, unit_cost, reason, notes, created_by, created_by_name, created_at)
+           VALUES (?, ?, 'CONSUMPTION', ?, ?, 'Daily Waffle Prep', 'Auto recipe deduction', ?, ?, ?)`,
+          [ingIds['WW-ING-06'], cId, chocoQty, 340, staffUser.id, staffUser.name, `${dStr} 18:15:00`]
+        );
+      }
+    }
+
+    // 7. Seed Wastage Records
+    const d1 = new Date(today.getTime() - 2 * 86400000).toISOString().slice(0, 10);
+    const d0 = today.toISOString().slice(0, 10);
+    dbQuery.run(
+      `INSERT INTO wastage_records (ingredient_id, cart_location_id, quantity, unit, estimated_cost, reason, notes, recorded_by, recorded_by_name, wastage_date)
+       VALUES (?, ?, 1.5, 'L', 102, 'Spoiled dairy products', 'Cart chiller door left slightly ajar', ?, ?, ?)`,
+      [ingIds['WW-ING-03'], c2Id, rahulUser.id, rahulUser.name, d1]
+    );
+    dbQuery.run(
+      `INSERT INTO wastage_records (ingredient_id, cart_location_id, quantity, unit, estimated_cost, reason, notes, recorded_by, recorded_by_name, wastage_date)
+       VALUES (?, ?, 0.4, 'L', 136, 'Spilled ingredients', 'Dispenser bottle slipped during rush hour', ?, ?, ?)`,
+      [ingIds['WW-ING-06'], c1Id, staffUser.id, staffUser.name, d0]
+    );
+
+    // 8. Seed Purchase Orders
+    const po1 = dbQuery.run(
+      `INSERT INTO purchase_orders (po_number, supplier_id, destination_location_id, status, total_cost, expected_date, notes, created_by, created_by_name)
+       VALUES (?, ?, ?, 'Ordered', ?, ?, ?, ?, ?)`,
+      ['PO-8801', s2, whId, 2850, new Date(today.getTime() + 86400000).toISOString().slice(0, 10), 'Morning chilled milk & butter replenishment', whUser.id, whUser.name]
+    ).lastInsertRowid;
+    dbQuery.run(`INSERT INTO purchase_order_items (po_id, ingredient_id, ordered_qty, received_qty, unit, unit_cost) VALUES (?, ?, 25, 0, 'L', 68)`, [po1, ingIds['WW-ING-03']]);
+    dbQuery.run(`INSERT INTO purchase_order_items (po_id, ingredient_id, ordered_qty, received_qty, unit, unit_cost) VALUES (?, ?, 2, 0, 'kg', 520)`, [po1, ingIds['WW-ING-04']]);
+
+    // 9. Seed Notifications
+    dbQuery.run(
+      `INSERT INTO notifications (target_role, type, title, message, link) VALUES (?, 'OUT_OF_STOCK', ?, ?, ?)`,
+      ['ALL', 'Dark Chocolate Sauce out at Cart #3', 'Campus Plaza Cart #3 has 0 L remaining. Approved transfer TRF-2601 is ready to dispatch.', '/transfers']
+    );
+    dbQuery.run(
+      `INSERT INTO notifications (target_role, type, title, message, link) VALUES (?, 'EXPIRY', ?, ?, ?)`,
+      ['ALL', 'Milk batch nearing expiry', 'Fresh Whole Milk batch BCH-03-2612 expires in 3 days. Prioritize FEFO dispatch.', '/wastage']
+    );
+    dbQuery.run(
+      `INSERT INTO notifications (target_role, type, title, message, link) VALUES (?, 'REQUEST', ?, ?, ?)`,
+      ['WAREHOUSE_MANAGER', '2 pending cart restock requests', 'Riverside Express Cart #2 and Food Street Kiosk #1 are waiting for approval.', '/requests']
+    );
+
+    saveDb();
+    console.log('Waffle & Whisk operations seed complete!');
+  }
+}
+
+function seedHqData() {
+  const branchCount = Number(dbQuery.get('SELECT COUNT(*) as c FROM hq_branches')?.c || 0);
+  if (branchCount > 0) return;
+
+  console.log('Seeding Waffle HQ central inventory & branch accounts...');
+  const branchPassHash = bcrypt.hashSync('cart123', 10);
+
+  // Ensure main admin account has role ADMIN
+  dbQuery.run(`UPDATE users SET role = 'ADMIN', name = 'Main Admin' WHERE username = 'admin'`);
+
+  const branches = [
+    { code: 'WW-001', name: 'Waffle & Whisk — Cart 01', location: 'Food Street Hub, Stall #14', contact: 'Priya Sharma', phone: '+91 98765 00101', user: 'ww001', email: 'cart01@waffleandwhisk.com' },
+    { code: 'WW-002', name: 'Waffle & Whisk — Cart 02', location: 'Riverside Promenade Deck', contact: 'Rahul Verma', phone: '+91 98765 00102', user: 'ww002', email: 'cart02@waffleandwhisk.com' },
+    { code: 'WW-003', name: 'Waffle & Whisk — Cart 03', location: 'Campus South Plaza', contact: 'Ananya Roy', phone: '+91 98765 00103', user: 'ww003', email: 'cart03@waffleandwhisk.com' },
+    { code: 'WW-004', name: 'Waffle & Whisk — Cart 04', location: 'Orion Galleria Atrium', contact: 'Kabir Nair', phone: '+91 98765 00104', user: 'ww004', email: 'cart04@waffleandwhisk.com' },
+  ];
+
+  const branchIds: Record<string, number> = {};
+  for (const b of branches) {
+    const bRes = dbQuery.run(
+      `INSERT INTO hq_branches (branch_code, name, location, contact_person, phone, status) VALUES (?, ?, ?, ?, ?, 'Active')`,
+      [b.code, b.name, b.location, b.contact, b.phone]
+    );
+    const bId = bRes.lastInsertRowid;
+    branchIds[b.code] = bId;
+
+    const existingUser = dbQuery.get(`SELECT id FROM users WHERE username = ? OR email = ?`, [b.user, b.email]);
+    if (existingUser) {
+      dbQuery.run(`UPDATE users SET role = 'BRANCH', branch_id = ?, name = ? WHERE id = ?`, [bId, b.name, existingUser.id]);
+    } else {
+      dbQuery.run(
+        `INSERT INTO users (name, email, username, phone, password_hash, role, status, branch_id) VALUES (?, ?, ?, ?, ?, 'BRANCH', 'ACTIVE', ?)`,
+        [b.name, b.email, b.user, b.phone, branchPassHash, bId]
+      );
+    }
+  }
+
+  // Link legacy staff user to WW-001 if present
+  dbQuery.run(`UPDATE users SET role = 'BRANCH', branch_id = ? WHERE username = 'staff'`, [branchIds['WW-001']]);
+
+  // Seed 16 central raw materials across the 8 categories
+  const mats = [
+    { sku: 'MAT-001', name: 'Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Rich Belgian chocolate drizzle (500 ml squeeze bottle)', img: '/assets/chocolate-sauce.jpg', unit: 'Bottles', inc: 1, min: 4, cost: 165, phys: 10, res: 5 },
+    { sku: 'MAT-002', name: 'White Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Silky ivory cocoa topping (500 ml bottle)', img: '/assets/white-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 175, phys: 8, res: 0 },
+    { sku: 'MAT-003', name: 'Dark Chocolate Sauce', cat: 'Chocolate and spreads', desc: '70% Belgian dark ganache sauce (500 ml bottle)', img: '/assets/dark-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 185, phys: 2, res: 0 }, // LOW STOCK: Only 2 left
+    { sku: 'MAT-004', name: 'Belgian Waffle Premix', cat: 'Waffle ingredients', desc: 'Signature crisp-golden waffle batter mix (5 kg pack)', img: '/assets/premix.jpg', unit: 'Kilograms', inc: 1, min: 10, cost: 190, phys: 40, res: 5 },
+    { sku: 'MAT-005', name: 'Artisanal Pastry Flour', cat: 'Waffle ingredients', desc: 'Fine sifted baking flour', img: '/assets/flour.jpg', unit: 'Kilograms', inc: 1, min: 8, cost: 65, phys: 30, res: 0 },
+    { sku: 'MAT-006', name: 'Fresh Whole Milk', cat: 'Dairy', desc: 'Chilled full-cream milk (1 L carton)', img: '/assets/milk.jpg', unit: 'Litres', inc: 1, min: 8, cost: 68, phys: 22, res: 4 },
+    { sku: 'MAT-007', name: 'Unsalted Cultured Butter', cat: 'Dairy', desc: 'Creamery butter blocks (500 g)', img: '/assets/butter.jpg', unit: 'Kilograms', inc: 0.5, min: 4, cost: 520, phys: 12, res: 0 },
+    { sku: 'MAT-008', name: 'Farm Fresh Eggs', cat: 'Dairy', desc: 'Grade-A fresh eggs (30 pcs tray)', img: '/assets/eggs.svg', unit: 'Packets', inc: 1, min: 4, cost: 210, phys: 14, res: 0 },
+    { sku: 'MAT-009', name: 'Fine Castor Sugar', cat: 'Other materials', desc: 'Dissolves smoothly for batters & dusting', img: '/assets/sugar-jar.svg', unit: 'Kilograms', inc: 1, min: 5, cost: 75, phys: 18, res: 0 },
+    { sku: 'MAT-010', name: 'Strawberry Compote Topping', cat: 'Fruits', desc: 'Chunky ruby strawberry fruit glaze', img: '/assets/strawberry-topping.jpg', unit: 'Bottles', inc: 1, min: 3, cost: 240, phys: 0, res: 0 }, // OUT OF STOCK example
+    { sku: 'MAT-011', name: 'Pure Amber Maple Syrup', cat: 'Syrups', desc: 'Canadian Grade-A amber maple syrup (1 L)', img: '/assets/maple-syrup.svg', unit: 'Litres', inc: 1, min: 4, cost: 480, phys: 9, res: 0 },
+    { sku: 'MAT-012', name: 'Madagascar Vanilla Ice Cream', cat: 'Toppings', desc: 'Scoopable artisan gelato tub (4 L)', img: '/assets/ice-cream.svg', unit: 'Boxes', inc: 1, min: 3, cost: 640, phys: 10, res: 0 },
+    { sku: 'MAT-013', name: 'Waffle Packaging Boxes', cat: 'Packaging', desc: 'Ventilated eco kraft clamshell (50 pcs/box)', img: '/assets/waffle-packaging.svg', unit: 'Boxes', inc: 1, min: 6, cost: 240, phys: 24, res: 2 },
+    { sku: 'MAT-014', name: 'Beverage Paper Cups', cat: 'Packaging', desc: '350 ml insulated cups with lids (50 pcs/pack)', img: '/assets/paper-cups.svg', unit: 'Packets', inc: 1, min: 5, cost: 185, phys: 16, res: 0 },
+    { sku: 'MAT-015', name: 'Disposable Wooden Spoons', cat: 'Packaging', desc: 'Food-grade birchwood dessert spoons (100 pcs/pack)', img: '/assets/cutlery.svg', unit: 'Packets', inc: 1, min: 5, cost: 130, phys: 20, res: 0 },
+    { sku: 'MAT-016', name: 'Café Serviette Napkins', cat: 'Other materials', desc: '2-ply embossed table napkins (100 pcs/pack)', img: '/assets/napkins.svg', unit: 'Packets', inc: 1, min: 6, cost: 60, phys: 28, res: 0 },
+  ];
+
+  const matIds: Record<string, number> = {};
+  for (const m of mats) {
+    const mRes = dbQuery.run(
+      `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [m.sku, m.name, m.cat, m.desc, m.img, m.unit, m.inc, m.min, m.cost]
+    );
+    const mId = mRes.lastInsertRowid;
+    matIds[m.sku] = mId;
+
+    dbQuery.run(
+      `INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, ?, ?)`,
+      [mId, m.phys, m.res]
+    );
+
+    if (m.phys > 0) {
+      dbQuery.run(
+        `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
+         VALUES (?, 'Stock added', ?, 0, 0, ?, 0, 0, 'Main Admin', 'Initial central warehouse stock')`,
+        [mId, m.phys, m.phys]
+      );
+    }
+  }
+
+  // Seed sample HQ orders aligned with reserved quantities (MAT-001: 5 res, MAT-004: 5 res, MAT-006: 4 res, MAT-013: 2 res)
+  const ord1 = dbQuery.run(
+    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at)
+     VALUES ('WW-ORD-0001', ?, 'Waffle & Whisk — Cart 01', 'Preparing', 'Morning rush replenishment', 'SEED-ORD-1', datetime('now', '-2 hours'), datetime('now', '-1 hour'))`,
+    [branchIds['WW-001']]
+  ).lastInsertRowid;
+  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Chocolate Sauce', '/assets/chocolate-sauce.jpg', 5, 'Bottles')`, [ord1, matIds['MAT-001']]);
+  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Belgian Waffle Premix', '/assets/premix.jpg', 5, 'Kilograms')`, [ord1, matIds['MAT-004']]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 01', 'Submitted via Waffle HQ')`, [ord1]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Order Placed', 'Approved', 'Main Admin', 'Approved for dispatch')`, [ord1]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Approved', 'Preparing', 'Main Admin', 'Packing crates in warehouse')`, [ord1]);
+
+  const ord2 = dbQuery.run(
+    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key)
+     VALUES ('WW-ORD-0002', ?, 'Waffle & Whisk — Cart 02', 'Order Placed', 'Need chilled milk and boxes before 4 PM', 'SEED-ORD-2')`,
+    [branchIds['WW-002']]
+  ).lastInsertRowid;
+  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Fresh Whole Milk', '/assets/milk.jpg', 4, 'Litres')`, [ord2, matIds['MAT-006']]);
+  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Waffle Packaging Boxes', '/assets/waffle-packaging.svg', 2, 'Boxes')`, [ord2, matIds['MAT-013']]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 02', 'Submitted via Waffle HQ')`, [ord2]);
+
+  const ord3 = dbQuery.run(
+    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at, dispatched_at)
+     VALUES ('WW-ORD-0003', ?, 'Waffle & Whisk — Cart 03', 'Dispatched', 'Afternoon van delivery', 'SEED-ORD-3', datetime('now', '-5 hours'), datetime('now', '-4 hours'), datetime('now', '-40 minutes'))`,
+    [branchIds['WW-003']]
+  ).lastInsertRowid;
+  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Pure Amber Maple Syrup', '/assets/maple-syrup.svg', 2, 'Litres')`, [ord3, matIds['MAT-011']]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 03', 'Submitted via Waffle HQ')`, [ord3]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Preparing', 'Dispatched', 'Main Admin', 'Out for delivery')`, [ord3]);
+
+  const ord4 = dbQuery.run(
+    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at, dispatched_at, delivered_at, delivered_by_name)
+     VALUES ('WW-ORD-0004', ?, 'Waffle & Whisk — Cart 04', 'Delivered', 'Weekend prep', 'SEED-ORD-4', datetime('now', '-1 day'), datetime('now', '-23 hours'), datetime('now', '-22 hours'), datetime('now', '-20 hours'), 'Waffle & Whisk — Cart 04')`,
+    [branchIds['WW-004']]
+  ).lastInsertRowid;
+  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Beverage Paper Cups', '/assets/paper-cups.svg', 4, 'Packets')`, [ord4, matIds['MAT-014']]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 04', 'Submitted via Waffle HQ')`, [ord4]);
+  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Dispatched', 'Delivered', 'Waffle & Whisk — Cart 04', 'Confirmed receipt')`, [ord4]);
+
+  // Seed Notifications
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message) VALUES ('ADMIN', 'ORDER_NEW', ?, 'New order WW-ORD-0002', 'Waffle & Whisk — Cart 02 ordered Fresh Whole Milk (4 Litres) and Waffle Packaging Boxes (2 Boxes).')`,
+    [ord2]
+  );
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, type, related_material_id, title, message) VALUES ('ADMIN', 'OUT_OF_STOCK', ?, 'Strawberry Compote Topping is out of stock', 'Central inventory has 0 Bottles available.')`,
+    [matIds['MAT-010']]
+  );
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message) VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, 'WW-ORD-0003 is on the way!', 'Your order has been dispatched from the central warehouse.')`,
+    [branchIds['WW-003'], ord3]
+  );
+
+  saveDb();
+  console.log('Waffle HQ central inventory & branch accounts seeded!');
+}

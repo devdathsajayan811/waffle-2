@@ -1,0 +1,79 @@
+# Waffle HQ — Waffle & Whisk Internal Inventory & Branch Ordering Platform
+
+**Fresh stock. Happy carts.**
+
+Waffle HQ is an internal raw-material ordering and shared central inventory web application connecting one central administrator (`ADMIN`) with multiple physical Waffle & Whisk food carts and branches (`BRANCH`).
+
+---
+
+## Tech Stack
+
+- **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS 3, Framer Motion, Lucide React, `qrcode.react`
+- **Backend:** Express, TypeScript (`tsx`), JWT authentication, Server-Sent Events (SSE) real-time sync (`/api/hq/events`)
+- **Database:** Local SQLite (`sql.js`) persisted to `waffle_wisk.db` with `CHECK` constraints and `BEGIN IMMEDIATE` atomic transactions (designed to mirror the same transactional reservation model cleanly if later connected to PostgreSQL / Supabase)
+
+---
+
+## Quick Setup & Running Locally
+
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+
+2. **Start development servers (Express API on port `5000` + Vite UI on port `5173`):**
+   ```bash
+   npm run dev
+   ```
+   Open [http://localhost:5173](http://localhost:5173) in your browser.
+
+3. **Build for production & run type-checking:**
+   ```bash
+   npm run build
+   ```
+
+4. **Individual server / client commands:**
+   - Backend only: `npm run server`
+   - Frontend only: `npm run client`
+
+---
+
+## Database Schema, Migrations & Real-Time Inventory Model
+
+On startup, `initDb()` in `server/db.ts`:
+1. Initializes `waffle_wisk.db` (if absent) and runs schema creation + automatic `users` table migration (`branch_id`, strict `'ADMIN' | 'BRANCH'` role normalization).
+2. Enforces central inventory integrity constraints:
+   - `physical_quantity >= 0`
+   - `reserved_quantity >= 0`
+   - `reserved_quantity <= physical_quantity`
+   - `available_quantity = physical_quantity - reserved_quantity`
+3. Seeds initial demo data automatically via `seedHqData()` when `hq_branches` is empty:
+   - 1 Main Administrator account
+   - 4 Branch accounts (`WW-001` through `WW-004`)
+   - 16 Central raw materials (`MAT-001` through `MAT-016` across 8 categories)
+   - 4 Sample branch orders (`WW-ORD-0001` through `WW-ORD-0004`)
+4. Uses `BEGIN IMMEDIATE` transactions, conditional stock updates, and `idempotency_key` deduplication so simultaneous branch orders cannot oversell stock or create duplicate reservations.
+5. Uses an append-only `hq_stock_movements` ledger (`Added`, `Adjusted`, `Reserved`, `Released`, `Dispatched`, `Returned`).
+
+To reset the local database back to the clean seeded state, stop the server and remove `waffle_wisk.db`, then start `npm run dev` again.
+
+---
+
+## Test Accounts
+
+Use the unified login screen (`POST /api/auth/login` auto-detects role and redirects automatically):
+
+| Role | Account Name | Login ID / Username | Password | Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| **Main Admin** | Central Administrator | `admin` | `admin123` | Central Inventory, All Orders, Branches, Stock History, Settings |
+| **Branch** | Cart 01 (`WW-001`) | `ww001` (or `WW-001`) | `cart123` | Shared Availability, Order Basket, Own Orders & Tracking |
+| **Branch** | Cart 02 (`WW-002`) | `ww002` (or `WW-002`) | `cart123` | Shared Availability, Order Basket, Own Orders & Tracking |
+| **Branch** | Cart 03 (`WW-003`) | `ww003` (or `WW-003`) | `cart123` | Shared Availability, Order Basket, Own Orders & Tracking |
+| **Branch** | Cart 04 (`WW-004`) | `ww004` (or `WW-004`) | `cart123` | Shared Availability, Order Basket, Own Orders & Tracking |
+
+---
+
+## Asset & Component Notes
+
+- **Brand Logo & Illustrations:** Stored locally in `public/assets/` (`public/waffle_logo.png` and `public/assets/waffle-logo.png` serve as the Waffle & Whisk emblem; replace those files directly if swapping in a master vector/PNG logo).
+- **Supplied Tracker Components:** `src/components/ui/tracker-card.tsx` (`PackageTrackerCard`, using `qrCodeValue` with local `QRCodeSVG` and `.conveyor-bg`) and `src/components/ui/order-status-tracker.tsx` (`OrderStatusTracker`, multi-item without retail pricing) are integrated across Branch Home, My Orders, Order Tracking, and Admin Orders.

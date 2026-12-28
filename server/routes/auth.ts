@@ -1,0 +1,124 @@
+import { Router, Response } from 'express';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { dbQuery } from '../db.js';
+import { JWT_SECRET, AuthenticatedRequest, authenticateToken, normalizeRole } from '../middleware/auth.js';
+
+const router = Router();
+
+// Unified Login (Auto-detects ADMIN vs BRANCH role)
+router.post('/login', (req, res) => {
+  const { identifier, password } = req.body;
+
+  if (!identifier || !password) {
+    return res.status(400).json({ error: 'Account ID / email and password are required' });
+  }
+
+  const term = identifier.trim();
+  const user = dbQuery.get(
+    `SELECT u.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.status as branch_status
+     FROM users u
+     LEFT JOIN hq_branches b ON u.branch_id = b.id
+     WHERE (LOWER(u.email) = LOWER(?) OR LOWER(u.username) = LOWER(?) OR LOWER(b.branch_code) = LOWER(?))`,
+    [term, term, term]
+  );
+
+  if (!user) {
+    return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
+  }
+
+  if (user.status !== 'ACTIVE') {
+    return res.status(403).json({ error: 'This account is disabled. Please contact the Main Admin.' });
+  }
+
+  const canonicalRole = normalizeRole(user.role);
+  if (canonicalRole === 'BRANCH' && user.branch_status && user.branch_status !== 'Active') {
+    return res.status(403).json({ error: 'This branch account is currently inactive. Please contact the Main Admin.' });
+  }
+
+  const isPasswordValid = bcrypt.compareSync(password, user.password_hash);
+  if (!isPasswordValid) {
+    return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
+  }
+
+  dbQuery.run('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
+
+  dbQuery.run(
+    'INSERT INTO audit_logs (action, user_id, user_name, user_role, description) VALUES (?, ?, ?, ?, ?)',
+    ['LOGIN', user.id, user.name, canonicalRole, `${user.name} signed into Waffle HQ.`]
+  );
+
+  const payload = {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    username: user.username,
+    role: canonicalRole,
+    branch_id: user.branch_id || null,
+    branch_code: user.branch_code || null,
+    branch_name: user.branch_name || null,
+    branch_location: user.branch_location || null,
+  };
+
+  const token = jwt.sign(
+    { id: user.id, role: canonicalRole, branch_id: user.branch_id || null },
+    JWT_SECRET,
+    { expiresIn: '24h' }
+  );
+  const settings = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+
+  return res.json({
+    token,
+    user: payload,
+    settings,
+  });
+});
+
+// Get Current User Profile
+router.get('/me', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Not authenticated' });
+  const user = dbQuery.get(
+    `SELECT u.id, u.name, u.email, u.username, u.phone, u.role, u.status, u.branch_id, u.created_at, u.last_login,
+            b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone, b.status as branch_status
+     FROM users u
+     LEFT JOIN hq_branches b ON u.branch_id = b.id
+     WHERE u.id = ?`,
+    [req.user.id]
+  );
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  const settings = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+  return res.json({
+    user: { ...user, role: normalizeRole(user.role) },
+    settings,
+  });
+});
+
+// Change Password
+router.post('/change-password', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const { currentPassword, newPassword, confirmPassword } = req.body;
+
+  if (!currentPassword || !newPassword || !confirmPassword) {
+    return res.status(400).json({ error: 'All fields are required' });
+  }
+  if (newPassword !== confirmPassword) {
+    return res.status(400).json({ error: 'New password and confirmation do not match' });
+  }
+  if (newPassword.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters long' });
+  }
+
+  const user = dbQuery.get('SELECT * FROM users WHERE id = ?', [req.user!.id]);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+
+  const isPasswordValid = bcrypt.compareSync(currentPassword, user.password_hash);
+  if (!isPasswordValid) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+
+  const newHash = bcrypt.hashSync(newPassword, 10);
+  dbQuery.run('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, req.user!.id]);
+
+  return res.json({ message: 'Password updated successfully' });
+});
+
+export default router;

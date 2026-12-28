@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect width="256" height="256" fill="#FFF8E9"/>
+  <ellipse cx="128" cy="208" rx="64" ry="13" fill="#302219" opacity="0.09"/>
+  <defs>
+    <linearGradient id="tub" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EFE7FB"/>
+      <stop offset="100%" stop-color="#C8B4EE"/>
+    </linearGradient>
+    <radialGradient id="scoop" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#FFF4DA"/>
+      <stop offset="100%" stop-color="#F2D7A5"/>
+    </radialGradient>
+  </defs>
+  <path d="M68 112 L188 112 L174 196 C172 203 166 206 158 206 L98 206 C90 206 84 203 82 196 Z" fill="url(#tub)"/>
+  <rect x="60" y="98" width="136" height="22" rx="11" fill="#FFC52F"/>
+  <rect x="64" y="102" width="128" height="8" rx="4" fill="#FFE082" opacity="0.7"/>
+  <circle cx="104" cy="84" r="24" fill="url(#scoop)"/>
+  <circle cx="152" cy="84" r="24" fill="url(#scoop)"/>
+  <circle cx="128" cy="72" r="28" fill="url(#scoop)"/>
+  <circle cx="128" cy="48" r="9" fill="#E85A6B"/>
+  <circle cx="125" cy="45" r="3" fill="#FFFFFF" opacity="0.65"/>
+  <rect x="94" y="142" width="68" height="32" rx="10" fill="#FFFFFF" opacity="0.75"/>
+</svg>
