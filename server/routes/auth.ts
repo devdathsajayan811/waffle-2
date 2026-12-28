@@ -3,7 +3,8 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { dbQuery } from '../db.js';
 import { text } from '../http.js';
-import { JWT_SECRET, AuthenticatedRequest, authenticateToken, normalizeRole } from '../middleware/auth.js';
+import { BLOCKED_PASSWORD_MESSAGE, JWT_SECRET, isBlockedPassword } from '../security.js';
+import { AuthenticatedRequest, authenticateToken, normalizeRole } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -25,16 +26,25 @@ router.post('/login', (req, res) => {
   );
 
   if (!user) {
-    return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
+    return res.status(401).json({ error: "That ID and password don't match an account. Check both and try again." });
   }
 
   if (!bcrypt.compareSync(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid account credentials. Please check your ID and password.' });
+    return res.status(401).json({ error: "That ID and password don't match an account. Check both and try again." });
   }
 
   const canonicalRole = normalizeRole(user.role);
   if (user.status !== 'ACTIVE' || (canonicalRole === 'BRANCH' && user.branch_status !== 'Active')) {
-    return res.status(403).json({ error: 'This account is not active. Please contact the Main Admin.' });
+    return res.status(403).json({ error: 'This account is switched off. Ask the warehouse admin to turn it back on.' });
+  }
+
+  if (isBlockedPassword(password)) {
+    return res.status(403).json({
+      error:
+        canonicalRole === 'ADMIN'
+          ? 'Demo passwords are switched off on this site. Set ADMIN_PASSWORD on the server and restart it.'
+          : 'Demo passwords are switched off on this site. Ask the warehouse admin to set a new one for your branch.',
+    });
   }
 
   dbQuery.run('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
@@ -108,6 +118,7 @@ router.post('/change-password', authenticateToken, (req: AuthenticatedRequest, r
   if (newPassword.length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters long' });
   }
+  if (isBlockedPassword(newPassword)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
 
   const user = dbQuery.get('SELECT * FROM users WHERE id = ?', [req.user!.id]);
   if (!user) return res.status(404).json({ error: 'User not found' });

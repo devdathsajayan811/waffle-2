@@ -21,11 +21,11 @@ Waffle HQ is an internal raw-material ordering and shared central inventory web 
    npm install
    ```
 
-2. **Start development servers (Express API on port `5000` + Vite UI on port `5173`):**
+2. **Start development servers (Express API on port `5000` + Vite UI on port `7000`):**
    ```bash
    npm run dev
    ```
-   Open [http://localhost:5173](http://localhost:5173) in your browser.
+   Open [http://localhost:7000](http://localhost:7000) in your browser.
 
 3. **Build for production & run type-checking:**
    ```bash
@@ -45,7 +45,8 @@ Waffle HQ is an internal raw-material ordering and shared central inventory web 
 
 | Name | Purpose |
 | :--- | :--- |
-| `JWT_SECRET` | Signs login tokens. **Set this on any deployed server**; without it a default from the source code is used. |
+| `JWT_SECRET` | Signs login tokens. **Set this on any deployed server.** Without it a live server makes up a random key, so everyone is signed out at each restart, and at random on hosts that run several copies (Vercel). |
+| `ADMIN_PASSWORD` | **Needed for the first sign-in on a live site** (8+ characters). Replaces the demo admin password at startup; ignored once the admin has their own. |
 | `WAFFLE_DB_PATH` | Where the SQLite file is kept. Default: `waffle_wisk.db` in the project folder. |
 | `PORT` | API port. Default: `5000`. |
 
@@ -95,7 +96,9 @@ To reset the local database back to the clean seeded state, stop the server and 
 
 ## Test Accounts
 
-Use the unified login screen (`POST /api/auth/login` auto-detects role and redirects automatically):
+These are filled in by buttons on the login page during development only; production builds leave the buttons out. **These passwords work only with `npm run dev` or `npm run server`.** Everywhere else (`npm start`, Vercel, `NODE_ENV=production`) they are refused: set `ADMIN_PASSWORD` to sign in as admin, then give each branch a new password from its page under Branches.
+
+Branches sign in at `/login` and management at `/admin/login`. Both use `POST /api/auth/login`, and the account's role decides which side opens:
 
 | Role | Account Name | Login ID / Username | Password | Scope |
 | :--- | :--- | :--- | :--- | :--- |

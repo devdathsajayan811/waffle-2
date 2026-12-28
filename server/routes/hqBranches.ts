@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
+import { BLOCKED_PASSWORD_MESSAGE, isBlockedPassword } from '../security.js';
 import { broadcastEvent } from '../events.js';
 import { HttpError, sendError, text } from '../http.js';
 import { presentMaterial } from './hqInventory.js';
@@ -160,6 +161,7 @@ router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedReq
     return res.status(400).json({ error: 'Branch name, location, contact person and login username are required.' });
   }
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  if (isBlockedPassword(password)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
 
   try {
     const created = dbQuery.transaction(() => {
@@ -229,6 +231,7 @@ router.post('/:id/reset-password', authenticateToken, requireRole('ADMIN'), (req
   if (new_password.length < 6) {
     return res.status(400).json({ error: 'New password must be at least 6 characters' });
   }
+  if (isBlockedPassword(new_password)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
   const user = dbQuery.get(`SELECT id FROM users WHERE branch_id = ? AND role = 'BRANCH'`, [branchId]);
   if (!user) return res.status(404).json({ error: 'Branch login account not found' });
 

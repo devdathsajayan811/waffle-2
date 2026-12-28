@@ -32,6 +32,24 @@ export function removeAuthToken() {
   localStorage.removeItem('waffle_token');
 }
 
+/** Why a session ended and where the person was, kept across the reload to the login page. */
+const ENDED_KEY = 'waffle_session_ended';
+export interface SessionEnded {
+  reason: string;
+  from: string;
+}
+export function readSessionEnded(): SessionEnded | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(ENDED_KEY) || 'null');
+  } catch {
+    return null;
+  }
+}
+export const clearSessionEnded = () => sessionStorage.removeItem(ENDED_KEY);
+
+/** Management and branches sign in on separate pages. */
+export const loginPathFor = (pathname: string) => (/^\/admin(\/|$)/.test(pathname) ? '/admin/login' : '/login');
+
 /** status 0 means the server could not be reached at all. */
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -67,10 +85,14 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (response.status === 401 && !isLoginRequest) {
     removeAuthToken();
-    if (window.location.pathname !== '/login') {
-      window.location.href = '/login';
+    const reason: string = (await response.json().catch(() => null))?.error || 'Your session has expired. Please sign in again.';
+    const { pathname, search } = window.location;
+    const loginPath = loginPathFor(pathname);
+    if (pathname !== loginPath) {
+      if (token) sessionStorage.setItem(ENDED_KEY, JSON.stringify({ reason, from: pathname + search } satisfies SessionEnded));
+      window.location.href = loginPath;
     }
-    throw new ApiError(401, 'Session expired. Please sign in again.');
+    throw new ApiError(401, reason);
   }
 
   const contentType = response.headers.get('content-type') || '';

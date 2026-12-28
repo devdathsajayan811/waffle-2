@@ -1,7 +1,8 @@
+// First, so that settings in .env are in place before any other module reads them
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
-import dotenv from 'dotenv';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 
@@ -19,8 +20,6 @@ import hqInventoryRoutes from './routes/hqInventory.js';
 import hqOrdersRoutes from './routes/hqOrders.js';
 import hqBranchesRoutes from './routes/hqBranches.js';
 import hqNotificationsRoutes from './routes/hqNotifications.js';
-
-dotenv.config();
 
 const serverDir =
   typeof __dirname !== 'undefined'

@@ -5,7 +5,8 @@ import { BasketProvider } from './context/BasketContext';
 
 import { Button } from './components/ui/button';
 import { FeedbackProvider } from './components/shared';
-import { Login } from './pages/Login';
+import { BranchLogin, ManagementLogin } from './pages/Login';
+import { loginPathFor } from './services/api';
 import { AdminLayout } from './components/admin/AdminLayout';
 import { AdminOverview } from './pages/admin/AdminOverview';
 import { AdminInventory } from './pages/admin/AdminInventory';
@@ -50,7 +51,7 @@ const RequireAuth: React.FC<{ children: React.ReactNode; role?: 'ADMIN' | 'BRANC
 
   if (!token || !user) {
     // Remember where they were headed, e.g. an order opened from its QR code
-    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+    return <Navigate to={loginPathFor(location.pathname)} replace state={{ from: location.pathname + location.search }} />;
   }
 
   // The QR code on a delivery opens the branch page; send admins to the same order on their side
@@ -114,7 +115,8 @@ export const App: React.FC = () => {
         <BasketProvider>
         <BrowserRouter>
           <Routes>
-            <Route path="/login" element={<Login />} />
+            <Route path="/login" element={<BranchLogin />} />
+            <Route path="/admin/login" element={<ManagementLogin />} />
             <Route path="/" element={<RootRedirect />} />
 
             <Route

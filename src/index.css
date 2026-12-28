@@ -53,6 +53,26 @@
       linear-gradient(90deg, rgba(217, 130, 18, 0.28) 5px, transparent 5px);
     background-size: 46px 46px;
   }
+  /* The cart's striped awning, hung across the top of the login page */
+  .awning {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='112' height='94'%3E%3Cpath d='M0 3h56v57a28 28 0 0 1-56 0z' fill='%23ffc52f'/%3E%3Cpath d='M56 3h56v57a28 28 0 0 1-56 0z' fill='%23f59a23'/%3E%3C/svg%3E");
+    background-size: auto 100%;
+    background-repeat: repeat-x;
+    background-position: center -4px;
+    filter: drop-shadow(0 6px 8px rgba(133, 68, 18, 0.16));
+  }
+  /* Management's awning, in the dark chocolate of the admin sidebar */
+  .awning-dark {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='112' height='94'%3E%3Cpath d='M0 3h56v57a28 28 0 0 1-56 0z' fill='%23302219'/%3E%3Cpath d='M56 3h56v57a28 28 0 0 1-56 0z' fill='%235c4331'/%3E%3C/svg%3E");
+  }
+  /* Blends an illustration's own cream backdrop into the page */
+  .soft-edges {
+    mix-blend-mode: multiply;
+    filter: brightness(1.12);
+    mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent), linear-gradient(transparent, #000 10%, #000 90%, transparent);
+    mask-composite: intersect;
+  }
+
   /* Reserved stock: promised, but still on the shelf */
   .hatch {
     background-image: repeating-linear-gradient(-45deg, #a85b0d 0 3px, #e9b98a 3px 6px);

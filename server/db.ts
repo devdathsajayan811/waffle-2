@@ -1,5 +1,6 @@
 import initSqlJs, { Database } from 'sql.js';
 import bcrypt from 'bcryptjs';
+import { demoLoginsAllowed, hasDemoPassword, isBlockedPassword } from './security.js';
 import path from 'path';
 import fs from 'fs';
 import { createRequire } from 'module';
@@ -815,6 +816,7 @@ export async function initDb() {
     seedData();
     seedHqData();
     retireLegacyAccounts();
+    replaceDemoAdminPassword();
   });
 }
 
@@ -827,6 +829,26 @@ function retireLegacyAccounts() {
     `UPDATE users SET status = 'DISABLED', branch_id = NULL
      WHERE role != 'ADMIN' AND email IN ('staff@wafflewisk.com', 'rahul@wafflewisk.com', 'warehouse@waffleandwhisk.com', 'manager@waffleandwhisk.com')`
   );
+}
+
+/**
+ * First sign-in on a live site: ADMIN_PASSWORD replaces the demo password. Once the admin has a password of their
+ * own it is left alone, so the variable can't undo a later change.
+ */
+function replaceDemoAdminPassword() {
+  if (demoLoginsAllowed) return;
+  const admins = dbQuery
+    .all(`SELECT id, password_hash FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN') AND status = 'ACTIVE'`)
+    .filter((u) => hasDemoPassword(u.password_hash));
+  if (admins.length === 0) return;
+
+  const password = process.env.ADMIN_PASSWORD || '';
+  if (password.length < 8 || isBlockedPassword(password)) {
+    console.warn('The admin cannot sign in yet: set ADMIN_PASSWORD (at least 8 characters, not a demo password) and restart.');
+    return;
+  }
+  const hash = bcrypt.hashSync(password, 10);
+  for (const a of admins) dbQuery.run('UPDATE users SET password_hash = ? WHERE id = ?', [hash, a.id]);
 }
 
 function seedData() {
