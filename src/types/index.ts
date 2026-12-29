@@ -1,3 +1,5 @@
+import type { GstStatus } from '../../shared/gst';
+
 export type UserRole = 'ADMIN' | 'BRANCH' | 'SUPER_ADMIN' | 'WAREHOUSE_MANAGER' | 'CART_MANAGER' | 'CART_EMPLOYEE' | 'STAFF';
 export type CanonicalRole = 'ADMIN' | 'BRANCH';
 export type UserStatus = 'ACTIVE' | 'DISABLED';
@@ -17,6 +19,7 @@ export interface User {
   contact_person?: string | null;
   branch_phone?: string | null;
   branch_status?: 'Active' | 'Inactive' | null;
+  branch_ownership?: 'OWN' | 'CUSTOMER' | null;
   created_at?: string;
   last_login?: string;
 }
@@ -29,6 +32,9 @@ export interface BusinessSettings {
   phone: string;
   email: string;
   gstin: string;
+  gst_status: GstStatus;
+  state_code: string;
+  price_includes_gst: number | boolean;
   currency_symbol: string;
   receipt_footer: string;
   default_gst_percent: number;
@@ -48,6 +54,13 @@ export interface HqBranch {
   contact_person: string;
   phone?: string;
   status: 'Active' | 'Inactive';
+  /** The shop's own cart (never charged) or a separate business (a customer) */
+  ownership: 'OWN' | 'CUSTOMER';
+  legal_name: string;
+  gstin: string;
+  state_code: string;
+  billing_address: string;
+  whatsapp: string;
   created_at: string;
   login_username?: string;
   login_email?: string;
@@ -68,12 +81,33 @@ export interface HqMaterial {
   quantity_increment: number;
   low_stock_threshold: number;
   internal_cost?: number;
+  /** Left out for the shop's own carts */
+  price_paise?: number | null;
+  gst_rate?: number | null;
+  hsn_code?: string;
+  /** Why a customer can't buy it yet */
+  sale_problem?: 'no-price' | 'no-rate' | null;
   is_active: number;
   physical_quantity?: number;
   reserved_quantity?: number;
   available_quantity: number;
+  /** Available stock rounded down to whole order steps: the most a branch can order */
+  orderable_quantity: number;
   stock_status: 'Available' | 'Low Stock' | 'Out of Stock';
   updated_at?: string;
+  /** Latest entry in the stock history (management only) */
+  last_change_at?: string | null;
+  last_change_by?: string | null;
+}
+
+/** An ingredient whose stock moved between being counted and being saved */
+export interface CountConflict {
+  material_id: number;
+  name: string;
+  unit: string;
+  physical_quantity: number;
+  changed_at?: string | null;
+  changed_by?: string | null;
 }
 
 export type HqOrderStatus =
@@ -85,6 +119,18 @@ export type HqOrderStatus =
   | 'Cancelled'
   | 'Rejected';
 
+/** What an order or basket costs, in paise. Empty for the shop's own carts. */
+export interface OrderAmounts {
+  charge_type: 'TRANSFER' | 'SALE';
+  gst_status?: GstStatus | null;
+  price_includes_gst?: number | null;
+  taxable_paise?: number | null;
+  cgst_paise?: number | null;
+  sgst_paise?: number | null;
+  igst_paise?: number | null;
+  total_paise?: number | null;
+}
+
 export interface HqOrderItem {
   id: number;
   order_id: number;
@@ -93,6 +139,9 @@ export interface HqOrderItem {
   image_path_snapshot?: string;
   quantity: number;
   unit_snapshot: string;
+  price_paise?: number | null;
+  gst_rate?: number | null;
+  taxable_paise?: number | null;
 }
 
 export interface HqOrderHistory {
@@ -105,7 +154,7 @@ export interface HqOrderHistory {
   created_at: string;
 }
 
-export interface HqOrder {
+export interface HqOrder extends OrderAmounts {
   id: number;
   order_number: string;
   branch_id: number;
@@ -134,6 +183,7 @@ export interface HqStockMovement {
   material_name: string;
   sku: string;
   unit: string;
+  image_path?: string;
   transaction_type:
     | 'Stock added'
     | 'Stock adjusted'

@@ -1,188 +1,79 @@
-import initSqlJs, { Database } from 'sql.js';
+import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
-import path from 'path';
 import fs from 'fs';
-import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
+import path from 'path';
+import { applyPendingRestore, backupIfDue, listBackups, scheduleBackups } from './backup.js';
+import { broadcastEvent } from './events.js';
+import { dbPath } from './paths.js';
+import { demoLoginsAllowed, hasDemoPassword, isBlockedPassword } from './security.js';
 
-const serverDir =
-  typeof __dirname !== 'undefined'
-    ? __dirname
-    : typeof import.meta !== 'undefined' && import.meta.url
-      ? path.dirname(fileURLToPath(import.meta.url))
-      : path.resolve(process.cwd(), 'server');
+let dbInstance: Database.Database | null = null;
 
-const isVercel = !!(process.env.VERCEL || process.env.NOW_BUILDER);
-const dbPath = isVercel ? '/tmp/waffle_wisk.db' : path.resolve(serverDir, '../waffle_wisk.db');
-const uploadsDir = isVercel ? '/tmp/uploads' : path.resolve(serverDir, '../uploads');
-
-if (!fs.existsSync(uploadsDir)) {
-  try {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  } catch (e) {
-    console.warn('Could not create uploads dir:', e);
-  }
+function database(): Database.Database {
+  if (!dbInstance) throw new Error('Database not initialized');
+  return dbInstance;
 }
 
-let dbInstance: Database | null = null;
-let inTransaction = false;
-
-export function saveDb() {
-  if (dbInstance && !inTransaction) {
-    try {
-      const data = dbInstance.export();
-      const buffer = Buffer.from(data);
-      fs.writeFileSync(dbPath, buffer);
-    } catch (err) {
-      console.warn('Database save skipped or failed:', err);
+function openDatabase(): Database.Database {
+  const exists = fs.existsSync(dbPath);
+  if (!exists) {
+    // An empty shop would hide the problem, and new orders would then pile up in the wrong file
+    if (!demoLoginsAllowed && listBackups().length > 0) {
+      throw new Error(`The database ${dbPath} is missing, but there are backups. Run "npm run restore -- latest", then start again.`);
     }
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    console.log(`Creating a new database at ${dbPath}`);
   }
-}
-
-export async function getDb(): Promise<Database> {
-  if (dbInstance) return dbInstance;
-
-  let SQL: any;
+  let db: Database.Database | undefined;
   try {
-    const wasmPath1 = path.resolve(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm');
-    const wasmPath2 = path.resolve(serverDir, '../node_modules/sql.js/dist/sql-wasm.wasm');
-    let wasmPath3 = '';
-    try {
-      const req = typeof require !== 'undefined' ? require : createRequire(import.meta.url);
-      wasmPath3 = req.resolve('sql.js/dist/sql-wasm.wasm');
-    } catch {
-      wasmPath3 = '';
-    }
-    let wasmBinary: Buffer | null = null;
-    for (const candidate of [wasmPath1, wasmPath2, wasmPath3]) {
-      if (candidate && fs.existsSync(candidate)) {
-        wasmBinary = fs.readFileSync(candidate);
-        break;
-      }
-    }
-
-    if (wasmBinary) {
-      SQL = await initSqlJs({
-        wasmBinary: wasmBinary.buffer.slice(
-          wasmBinary.byteOffset,
-          wasmBinary.byteOffset + wasmBinary.byteLength
-        ) as ArrayBuffer,
-      });
-    } else {
-      SQL = await initSqlJs({
-        locateFile: (file) => {
-          const wasmPath = path.resolve(process.cwd(), 'node_modules/sql.js/dist', file);
-          if (fs.existsSync(wasmPath)) return wasmPath;
-          return file;
-        },
-      });
-    }
+    db = new Database(dbPath, { timeout: 5000 });
+    // Every finished change is on the disk before the person is told it worked, even if the power fails
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = FULL');
+    // Off while old tables are rebuilt; initDb() turns it on
+    db.pragma('foreign_keys = OFF');
+    const check = db.pragma('quick_check', { simple: true });
+    if (check !== 'ok') throw new Error(String(check));
+    return db;
   } catch (err) {
-    console.warn('initSqlJs wasmBinary failed, trying fallback:', err);
-    SQL = await initSqlJs();
+    db?.close();
+    throw new Error(
+      `Could not open the database ${dbPath} (${err instanceof Error ? err.message : err}). Nothing was changed. If it is damaged, run "npm run restore -- latest", then start again.`
+    );
   }
-
-  const repoDbPath = path.resolve(process.cwd(), 'waffle_wisk.db');
-  const altRepoDbPath = path.resolve(serverDir, '../waffle_wisk.db');
-
-  let fileToLoad: string | null = null;
-  if (fs.existsSync(dbPath)) {
-    fileToLoad = dbPath;
-  } else if (fs.existsSync(repoDbPath)) {
-    fileToLoad = repoDbPath;
-  } else if (fs.existsSync(altRepoDbPath)) {
-    fileToLoad = altRepoDbPath;
-  }
-
-  if (fileToLoad) {
-    try {
-      const filebuffer = fs.readFileSync(fileToLoad);
-      dbInstance = new SQL.Database(filebuffer);
-      if (isVercel && fileToLoad !== dbPath) {
-        try {
-          fs.writeFileSync(dbPath, filebuffer);
-        } catch (e) {
-          console.warn('Could not mirror bundled DB to /tmp:', e);
-        }
-      }
-    } catch (e) {
-      console.warn('Failed reading DB file, creating fresh DB:', e);
-      dbInstance = new SQL.Database();
-    }
-  } else {
-    dbInstance = new SQL.Database();
-  }
-  return dbInstance!;
 }
+
+export function closeDb() {
+  dbInstance?.close();
+  dbInstance = null;
+}
+
+/** SQLite has no true/false or undefined. */
+const toSql = (params: any[]) => params.map((p) => (p === undefined ? null : typeof p === 'boolean' ? Number(p) : p));
 
 export const dbQuery = {
   all(sql: string, params: any[] = []): any[] {
-    if (!dbInstance) throw new Error('Database not initialized');
-    const sqlite = dbInstance;
-    const stmt = sqlite.prepare(sql);
-    stmt.bind(params);
-    const results: any[] = [];
-    while (stmt.step()) {
-      results.push(stmt.getAsObject());
-    }
-    stmt.free();
-    return results;
+    return database().prepare(sql).all(...toSql(params));
   },
 
   get(sql: string, params: any[] = []): any | undefined {
-    const results = this.all(sql, params);
-    return results.length > 0 ? results[0] : undefined;
+    return database().prepare(sql).get(...toSql(params));
   },
 
+  /** Throws if the change could not be saved, so nobody is told that a lost change worked. */
   run(sql: string, params: any[] = []): { lastInsertRowid: number; changes: number } {
-    if (!dbInstance) throw new Error('Database not initialized');
-    const sqlite = dbInstance;
-    sqlite.run(sql, params);
-
-    const res = sqlite.exec('SELECT last_insert_rowid() as id, changes() as cnt');
-    let lastInsertRowid = 0;
-    let changes = 0;
-    if (res && res.length > 0 && res[0].values && res[0].values.length > 0) {
-      lastInsertRowid = Number(res[0].values[0][0]);
-      changes = Number(res[0].values[0][1]);
-    }
-
-    saveDb();
-    return { lastInsertRowid, changes };
+    const result = database().prepare(sql).run(...toSql(params));
+    return { lastInsertRowid: Number(result.lastInsertRowid), changes: result.changes };
   },
 
-  exec(sql: string) {
-    if (!dbInstance) throw new Error('Database not initialized');
-    dbInstance.exec(sql);
-    saveDb();
-  },
-
+  /** All of it happens or none of it does. A transaction inside another joins the outer one. */
   transaction<T>(fn: () => T): T {
-    if (!dbInstance) throw new Error('Database not initialized');
-    if (inTransaction) {
-      return fn();
-    }
-    inTransaction = true;
-    dbInstance.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      dbInstance.exec('COMMIT');
-      inTransaction = false;
-      saveDb();
-      return result;
-    } catch (err) {
-      try {
-        dbInstance.exec('ROLLBACK');
-      } catch (_rollbackErr) {
-        // Ignore rollback failure
-      }
-      inTransaction = false;
-      throw err;
-    }
+    const db = database();
+    return db.inTransaction ? fn() : db.transaction(fn).immediate();
   },
 };
 
-function migrateUsersTableIfNeeded(sqlite: Database) {
+function migrateUsersTableIfNeeded(sqlite: Database.Database) {
   const tableInfo = dbQuery.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`);
   if (tableInfo && typeof tableInfo.sql === 'string' && !tableInfo.sql.includes('branch_id')) {
     console.log('Migrating users table to support 2-role Waffle HQ accounts (ADMIN, BRANCH)...');
@@ -207,7 +98,7 @@ function migrateUsersTableIfNeeded(sqlite: Database) {
 
     for (const u of existingUsers) {
       const nextRole = u.role === 'ADMIN' || u.role === 'SUPER_ADMIN' ? 'ADMIN' : 'BRANCH';
-      sqlite.run(
+      dbQuery.run(
         `INSERT INTO users_new (id, name, email, username, phone, password_hash, role, status, assigned_cart_id, branch_id, created_at, last_login)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -236,7 +127,11 @@ function migrateUsersTableIfNeeded(sqlite: Database) {
 
 export async function initDb() {
   console.log('Initializing Waffle HQ Database Schema...');
-  const sqlite = await getDb();
+  applyPendingRestore();
+  // Before anything below changes it. A failed backup must not keep the shop closed.
+  let backupError: unknown;
+  if (fs.existsSync(dbPath)) await backupIfDue().catch((err) => (backupError = err));
+  const sqlite = (dbInstance ??= openDatabase());
 
   sqlite.exec(`
     -- Users Table (Role A: ADMIN, Role B: BRANCH)
@@ -257,6 +152,10 @@ export async function initDb() {
   `);
 
   migrateUsersTableIfNeeded(sqlite);
+  // Raising an account's token_version cancels every login token it was given before
+  if (!dbQuery.all(`PRAGMA table_info(users)`).some((c) => c.name === 'token_version')) {
+    sqlite.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`);
+  }
 
   sqlite.exec(`
     -- Legacy & POS Tables (Preserved)
@@ -805,9 +704,125 @@ export async function initDb() {
     );
   `);
 
-  saveDb();
-  seedData();
-  seedHqData();
+  addSellingColumns();
+
+  dbQuery.transaction(() => {
+    // Sample branches, stock and orders are for development only
+    if (demoLoginsAllowed) {
+      seedData();
+      seedHqData();
+    } else {
+      createLiveBasics();
+    }
+    // The sample GSTIN isn't this shop's, so it must never reach a bill
+    dbQuery.run(`UPDATE business_settings SET gstin = '' WHERE gstin = '27AABCT3518Q1ZB'`);
+    retireLegacyAccounts();
+    replaceDemoAdminPassword();
+  });
+  sqlite.pragma('foreign_keys = ON');
+
+  if (backupError) reportBackupFailure(backupError);
+  else await backupIfDue().catch(reportBackupFailure); // a brand-new database has none yet
+  scheduleBackups(reportBackupFailure);
+}
+
+/** Backups that stop working must not go unnoticed until one is needed. */
+function reportBackupFailure(err: unknown) {
+  console.error('BACKUP FAILED:', err);
+  if (dbQuery.get(`SELECT id FROM hq_notifications WHERE type = 'BACKUP_FAILED' AND is_read = 0`)) return;
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, type, title, message)
+     VALUES ('ADMIN', 'BACKUP_FAILED', 'Daily backup failed', 'Orders still work, but today''s data has no backup. Check the server log and disk space.')`
+  );
+  broadcastEvent('notification:created', {}, { role: 'ADMIN' });
+}
+
+/** Prices, tax and customer details came after the first databases were made. Money is in paise. */
+function addSellingColumns() {
+  const add = (table: string, columns: Record<string, string>) => {
+    const existing = new Set(dbQuery.all(`PRAGMA table_info(${table})`).map((c) => c.name));
+    for (const [name, type] of Object.entries(columns)) {
+      if (!existing.has(name)) database().exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
+  };
+  const amounts = { cgst_paise: 'INTEGER', sgst_paise: 'INTEGER', igst_paise: 'INTEGER', taxable_paise: 'INTEGER', total_paise: 'INTEGER' };
+
+  dbQuery.transaction(() => {
+    // NULL means "not decided yet", which is different from 0%
+    add('hq_materials', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: "TEXT NOT NULL DEFAULT ''" });
+    // Existing branches stay as they were: the shop's own carts, which are not charged
+    add('hq_branches', {
+      ownership: "TEXT NOT NULL DEFAULT 'OWN' CHECK(ownership IN ('OWN', 'CUSTOMER'))",
+      legal_name: "TEXT NOT NULL DEFAULT ''",
+      gstin: "TEXT NOT NULL DEFAULT ''",
+      state_code: "TEXT NOT NULL DEFAULT ''",
+      billing_address: "TEXT NOT NULL DEFAULT ''",
+      whatsapp: "TEXT NOT NULL DEFAULT ''",
+    });
+    add('business_settings', {
+      gst_status: "TEXT NOT NULL DEFAULT 'UNCONFIRMED'",
+      state_code: "TEXT NOT NULL DEFAULT ''",
+      price_includes_gst: 'INTEGER NOT NULL DEFAULT 0',
+    });
+    // Copied onto each order, so later changes to prices or settings never alter it
+    add('hq_orders', {
+      charge_type: "TEXT NOT NULL DEFAULT 'TRANSFER' CHECK(charge_type IN ('TRANSFER', 'SALE'))",
+      gst_status: 'TEXT',
+      price_includes_gst: 'INTEGER',
+      shop_state: 'TEXT',
+      place_state: 'TEXT',
+      ...amounts,
+    });
+    add('hq_order_items', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: 'TEXT', ...amounts });
+  });
+}
+
+/**
+ * The old point-of-sale demo logins don't belong to a cart. One of them ("staff") was linked to WW-001 as a
+ * second login, which broke signing in as WW-001, listed that branch twice and sent password resets to the wrong account.
+ */
+function retireLegacyAccounts() {
+  dbQuery.run(
+    `UPDATE users SET status = 'DISABLED', branch_id = NULL
+     WHERE role != 'ADMIN' AND email IN ('staff@wafflewisk.com', 'rahul@wafflewisk.com', 'warehouse@waffleandwhisk.com', 'manager@waffleandwhisk.com')`
+  );
+}
+
+/**
+ * First sign-in on a live site: ADMIN_PASSWORD replaces the demo password. Once the admin has a password of their
+ * own it is left alone, so the variable can't undo a later change.
+ */
+function replaceDemoAdminPassword() {
+  if (demoLoginsAllowed) return;
+  const admins = dbQuery
+    .all(`SELECT id, password_hash FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN') AND status = 'ACTIVE'`)
+    .filter((u) => hasDemoPassword(u.password_hash));
+  if (admins.length === 0) return;
+
+  const password = process.env.ADMIN_PASSWORD || '';
+  if (password.length < 8 || isBlockedPassword(password)) {
+    console.warn('The admin cannot sign in yet: set ADMIN_PASSWORD (at least 8 characters, not a demo password) and restart.');
+    return;
+  }
+  const hash = bcrypt.hashSync(password, 10);
+  for (const a of admins) {
+    dbQuery.run('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', [hash, a.id]);
+  }
+}
+
+/** A new live site starts empty: one admin, and business details for them to fill in. Existing data is left alone. */
+function createLiveBasics() {
+  if (!dbQuery.get(`SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN')`)) {
+    // The demo password can't be used on a live site; replaceDemoAdminPassword() swaps it for ADMIN_PASSWORD
+    dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES ('Main Admin', 'admin', 'admin', '', ?, 'ADMIN', 'ACTIVE')`,
+      [bcrypt.hashSync('admin123', 10)]
+    );
+  }
+  dbQuery.run(
+    `INSERT OR IGNORE INTO business_settings (id, business_name, logo_url, address, phone, email, gstin)
+     VALUES (1, 'Waffle & Whisk', '/waffle_logo.png', '', '', '', '')`
+  );
 }
 
 function seedData() {
@@ -1139,7 +1154,6 @@ function seedData() {
       ['WAREHOUSE_MANAGER', '2 pending cart restock requests', 'Riverside Express Cart #2 and Food Street Kiosk #1 are waiting for approval.', '/requests']
     );
 
-    saveDb();
     console.log('Waffle & Whisk operations seed complete!');
   }
 }
@@ -1181,30 +1195,51 @@ function seedHqData() {
     }
   }
 
-  // Link legacy staff user to WW-001 if present
-  dbQuery.run(`UPDATE users SET role = 'BRANCH', branch_id = ? WHERE username = 'staff'`, [branchIds['WW-001']]);
-
   // Seed 16 central raw materials across the 8 categories
   const mats = [
-    { sku: 'MAT-001', name: 'Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Rich Belgian chocolate drizzle (500 ml squeeze bottle)', img: '/assets/chocolate-sauce.jpg', unit: 'Bottles', inc: 1, min: 4, cost: 165, phys: 10, res: 5 },
-    { sku: 'MAT-002', name: 'White Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Silky ivory cocoa topping (500 ml bottle)', img: '/assets/white-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 175, phys: 8, res: 0 },
-    { sku: 'MAT-003', name: 'Dark Chocolate Sauce', cat: 'Chocolate and spreads', desc: '70% Belgian dark ganache sauce (500 ml bottle)', img: '/assets/dark-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 185, phys: 2, res: 0 }, // LOW STOCK: Only 2 left
-    { sku: 'MAT-004', name: 'Belgian Waffle Premix', cat: 'Waffle ingredients', desc: 'Signature crisp-golden waffle batter mix (5 kg pack)', img: '/assets/premix.jpg', unit: 'Kilograms', inc: 1, min: 10, cost: 190, phys: 40, res: 5 },
-    { sku: 'MAT-005', name: 'Artisanal Pastry Flour', cat: 'Waffle ingredients', desc: 'Fine sifted baking flour', img: '/assets/flour.jpg', unit: 'Kilograms', inc: 1, min: 8, cost: 65, phys: 30, res: 0 },
-    { sku: 'MAT-006', name: 'Fresh Whole Milk', cat: 'Dairy', desc: 'Chilled full-cream milk (1 L carton)', img: '/assets/milk.jpg', unit: 'Litres', inc: 1, min: 8, cost: 68, phys: 22, res: 4 },
-    { sku: 'MAT-007', name: 'Unsalted Cultured Butter', cat: 'Dairy', desc: 'Creamery butter blocks (500 g)', img: '/assets/butter.jpg', unit: 'Kilograms', inc: 0.5, min: 4, cost: 520, phys: 12, res: 0 },
-    { sku: 'MAT-008', name: 'Farm Fresh Eggs', cat: 'Dairy', desc: 'Grade-A fresh eggs (30 pcs tray)', img: '/assets/eggs.svg', unit: 'Packets', inc: 1, min: 4, cost: 210, phys: 14, res: 0 },
-    { sku: 'MAT-009', name: 'Fine Castor Sugar', cat: 'Other materials', desc: 'Dissolves smoothly for batters & dusting', img: '/assets/sugar-jar.svg', unit: 'Kilograms', inc: 1, min: 5, cost: 75, phys: 18, res: 0 },
-    { sku: 'MAT-010', name: 'Strawberry Compote Topping', cat: 'Fruits', desc: 'Chunky ruby strawberry fruit glaze', img: '/assets/strawberry-topping.jpg', unit: 'Bottles', inc: 1, min: 3, cost: 240, phys: 0, res: 0 }, // OUT OF STOCK example
-    { sku: 'MAT-011', name: 'Pure Amber Maple Syrup', cat: 'Syrups', desc: 'Canadian Grade-A amber maple syrup (1 L)', img: '/assets/maple-syrup.svg', unit: 'Litres', inc: 1, min: 4, cost: 480, phys: 9, res: 0 },
-    { sku: 'MAT-012', name: 'Madagascar Vanilla Ice Cream', cat: 'Toppings', desc: 'Scoopable artisan gelato tub (4 L)', img: '/assets/ice-cream.svg', unit: 'Boxes', inc: 1, min: 3, cost: 640, phys: 10, res: 0 },
-    { sku: 'MAT-013', name: 'Waffle Packaging Boxes', cat: 'Packaging', desc: 'Ventilated eco kraft clamshell (50 pcs/box)', img: '/assets/waffle-packaging.svg', unit: 'Boxes', inc: 1, min: 6, cost: 240, phys: 24, res: 2 },
-    { sku: 'MAT-014', name: 'Beverage Paper Cups', cat: 'Packaging', desc: '350 ml insulated cups with lids (50 pcs/pack)', img: '/assets/paper-cups.svg', unit: 'Packets', inc: 1, min: 5, cost: 185, phys: 16, res: 0 },
-    { sku: 'MAT-015', name: 'Disposable Wooden Spoons', cat: 'Packaging', desc: 'Food-grade birchwood dessert spoons (100 pcs/pack)', img: '/assets/cutlery.svg', unit: 'Packets', inc: 1, min: 5, cost: 130, phys: 20, res: 0 },
-    { sku: 'MAT-016', name: 'Café Serviette Napkins', cat: 'Other materials', desc: '2-ply embossed table napkins (100 pcs/pack)', img: '/assets/napkins.svg', unit: 'Packets', inc: 1, min: 6, cost: 60, phys: 28, res: 0 },
+    { sku: 'MAT-001', name: 'Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Rich Belgian chocolate drizzle (500 ml squeeze bottle)', img: '/assets/chocolate-sauce.jpg', unit: 'Bottles', inc: 1, min: 4, cost: 165, phys: 10 },
+    { sku: 'MAT-002', name: 'White Chocolate Sauce', cat: 'Chocolate and spreads', desc: 'Silky ivory cocoa topping (500 ml bottle)', img: '/assets/white-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 175, phys: 8 },
+    { sku: 'MAT-003', name: 'Dark Chocolate Sauce', cat: 'Chocolate and spreads', desc: '70% Belgian dark ganache sauce (500 ml bottle)', img: '/assets/dark-chocolate-sauce.svg', unit: 'Bottles', inc: 1, min: 3, cost: 185, phys: 2 }, // LOW STOCK: Only 2 left
+    { sku: 'MAT-004', name: 'Belgian Waffle Premix', cat: 'Waffle ingredients', desc: 'Signature crisp-golden waffle batter mix (5 kg pack)', img: '/assets/premix.jpg', unit: 'Kilograms', inc: 1, min: 10, cost: 190, phys: 40 },
+    { sku: 'MAT-005', name: 'Artisanal Pastry Flour', cat: 'Waffle ingredients', desc: 'Fine sifted baking flour', img: '/assets/flour.jpg', unit: 'Kilograms', inc: 1, min: 8, cost: 65, phys: 30 },
+    { sku: 'MAT-006', name: 'Fresh Whole Milk', cat: 'Dairy', desc: 'Chilled full-cream milk (1 L carton)', img: '/assets/milk.jpg', unit: 'Litres', inc: 1, min: 8, cost: 68, phys: 22 },
+    { sku: 'MAT-007', name: 'Unsalted Cultured Butter', cat: 'Dairy', desc: 'Creamery butter blocks (500 g)', img: '/assets/butter.jpg', unit: 'Kilograms', inc: 0.5, min: 4, cost: 520, phys: 12 },
+    { sku: 'MAT-008', name: 'Farm Fresh Eggs', cat: 'Dairy', desc: 'Grade-A fresh eggs (30 pcs tray)', img: '/assets/eggs.svg', unit: 'Packets', inc: 1, min: 4, cost: 210, phys: 14 },
+    { sku: 'MAT-009', name: 'Fine Castor Sugar', cat: 'Other materials', desc: 'Dissolves smoothly for batters & dusting', img: '/assets/sugar-jar.svg', unit: 'Kilograms', inc: 1, min: 5, cost: 75, phys: 18 },
+    { sku: 'MAT-010', name: 'Strawberry Compote Topping', cat: 'Fruits', desc: 'Chunky ruby strawberry fruit glaze', img: '/assets/strawberry-topping.jpg', unit: 'Bottles', inc: 1, min: 3, cost: 240, phys: 0 }, // OUT OF STOCK example
+    { sku: 'MAT-011', name: 'Pure Amber Maple Syrup', cat: 'Syrups', desc: 'Canadian Grade-A amber maple syrup (1 L)', img: '/assets/maple-syrup.svg', unit: 'Litres', inc: 1, min: 4, cost: 480, phys: 11 },
+    { sku: 'MAT-012', name: 'Madagascar Vanilla Ice Cream', cat: 'Toppings', desc: 'Scoopable artisan gelato tub (4 L)', img: '/assets/ice-cream.svg', unit: 'Boxes', inc: 1, min: 3, cost: 640, phys: 10 },
+    { sku: 'MAT-013', name: 'Waffle Packaging Boxes', cat: 'Packaging', desc: 'Ventilated eco kraft clamshell (50 pcs/box)', img: '/assets/waffle-packaging.svg', unit: 'Boxes', inc: 1, min: 6, cost: 240, phys: 24 },
+    { sku: 'MAT-014', name: 'Beverage Paper Cups', cat: 'Packaging', desc: '350 ml insulated cups with lids (50 pcs/pack)', img: '/assets/paper-cups.svg', unit: 'Packets', inc: 1, min: 5, cost: 185, phys: 20 },
+    { sku: 'MAT-015', name: 'Disposable Wooden Spoons', cat: 'Packaging', desc: 'Food-grade birchwood dessert spoons (100 pcs/pack)', img: '/assets/cutlery.svg', unit: 'Packets', inc: 1, min: 5, cost: 130, phys: 20 },
+    { sku: 'MAT-016', name: 'Café Serviette Napkins', cat: 'Other materials', desc: '2-ply embossed table napkins (100 pcs/pack)', img: '/assets/napkins.svg', unit: 'Packets', inc: 1, min: 6, cost: 60, phys: 28 },
   ];
 
   const matIds: Record<string, number> = {};
+  const moveStock = (
+    sku: string,
+    type: string,
+    physDelta: number,
+    resDelta: number,
+    when: string,
+    reason: string,
+    ref?: { orderId: number; branchId: number; actor: string }
+  ) => {
+    if (!physDelta && !resDelta) return;
+    const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [matIds[sku]]);
+    const phys = Number(inv.physical_quantity);
+    const res = Number(inv.reserved_quantity);
+    dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, reserved_quantity = ? WHERE material_id = ?`, [
+      phys + physDelta,
+      res + resDelta,
+      matIds[sku],
+    ]);
+    dbQuery.run(
+      `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))`,
+      [matIds[sku], type, physDelta, resDelta, phys, phys + physDelta, res, res + resDelta, ref?.orderId ?? null, ref?.branchId ?? null, ref?.actor ?? 'Main Admin', reason, when]
+    );
+  };
   for (const m of mats) {
     const mRes = dbQuery.run(
       `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
@@ -1214,62 +1249,83 @@ function seedHqData() {
     const mId = mRes.lastInsertRowid;
     matIds[m.sku] = mId;
 
-    dbQuery.run(
-      `INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, ?, ?)`,
-      [mId, m.phys, m.res]
-    );
-
-    if (m.phys > 0) {
-      dbQuery.run(
-        `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
-         VALUES (?, 'Stock added', ?, 0, 0, ?, 0, 0, 'Main Admin', 'Initial central warehouse stock')`,
-        [mId, m.phys, m.phys]
-      );
-    }
+    dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [mId]);
+    moveStock(m.sku, 'Stock added', m.phys, 0, '-2 days', 'Opening warehouse stock');
   }
 
-  // Seed sample HQ orders aligned with reserved quantities (MAT-001: 5 res, MAT-004: 5 res, MAT-006: 4 res, MAT-013: 2 res)
-  const ord1 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at)
-     VALUES ('WW-ORD-0001', ?, 'Waffle & Whisk — Cart 01', 'Preparing', 'Morning rush replenishment', 'SEED-ORD-1', datetime('now', '-2 hours'), datetime('now', '-1 hour'))`,
-    [branchIds['WW-001']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Chocolate Sauce', '/assets/chocolate-sauce.jpg', 5, 'Bottles')`, [ord1, matIds['MAT-001']]);
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Belgian Waffle Premix', '/assets/premix.jpg', 5, 'Kilograms')`, [ord1, matIds['MAT-004']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 01', 'Submitted via Waffle HQ')`, [ord1]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Order Placed', 'Approved', 'Main Admin', 'Approved for dispatch')`, [ord1]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Approved', 'Preparing', 'Main Admin', 'Packing crates in warehouse')`, [ord1]);
+  // Sample orders. Each one is replayed step by step so that order times, stock levels and the ledger all agree.
+  type Step = [status: string, when: string, by: 'HQ' | 'BRANCH', note?: string];
+  const seedOrder = (
+    num: number,
+    code: string,
+    notes: string,
+    lines: Array<[sku: string, qty: number]>,
+    steps: Step[]
+  ) => {
+    const branchName = branches.find((b) => b.code === code)!.name;
+    const orderNumber = `WW-ORD-${String(num).padStart(4, '0')}`;
+    const orderId = dbQuery.run(
+      `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, created_at)
+       VALUES (?, ?, ?, 'Order Placed', ?, ?, datetime('now', ?))`,
+      [orderNumber, branchIds[code], branchName, notes, `SEED-ORD-${num}`, steps[0][1]]
+    ).lastInsertRowid;
+    for (const [sku, qty] of lines) {
+      const m = mats.find((x) => x.sku === sku)!;
+      dbQuery.run(
+        `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, ?, ?, ?, ?)`,
+        [orderId, matIds[sku], m.name, m.img, qty, m.unit]
+      );
+    }
+    steps.forEach(([status, when, by, note], i) => {
+      const actor = by === 'HQ' ? 'Main Admin' : branchName;
+      dbQuery.run(
+        `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes, created_at) VALUES (?, ?, ?, ?, ?, datetime('now', ?))`,
+        [orderId, i ? steps[i - 1][0] : null, status, actor, note || '', when]
+      );
+      const column: Record<string, string> = {
+        Approved: 'approved_at',
+        Preparing: 'preparing_at',
+        Dispatched: 'dispatched_at',
+        Delivered: 'delivered_at',
+      };
+      if (column[status]) {
+        dbQuery.run(`UPDATE hq_orders SET status = ?, ${column[status]} = datetime('now', ?) WHERE id = ?`, [status, when, orderId]);
+      }
+      if (status === 'Delivered') dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
+      for (const [sku, qty] of lines) {
+        const ref = { orderId, branchId: branchIds[code], actor };
+        if (status === 'Order Placed') moveStock(sku, 'Stock reserved', 0, qty, when, `Reserved for ${orderNumber}`, ref);
+        if (status === 'Dispatched') moveStock(sku, 'Stock dispatched', -qty, -qty, when, `Dispatched ${orderNumber}`, ref);
+      }
+    });
+    return orderId;
+  };
 
-  const ord2 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key)
-     VALUES ('WW-ORD-0002', ?, 'Waffle & Whisk — Cart 02', 'Order Placed', 'Need chilled milk and boxes before 4 PM', 'SEED-ORD-2')`,
-    [branchIds['WW-002']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Fresh Whole Milk', '/assets/milk.jpg', 4, 'Litres')`, [ord2, matIds['MAT-006']]);
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Waffle Packaging Boxes', '/assets/waffle-packaging.svg', 2, 'Boxes')`, [ord2, matIds['MAT-013']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 02', 'Submitted via Waffle HQ')`, [ord2]);
-
-  const ord3 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at, dispatched_at)
-     VALUES ('WW-ORD-0003', ?, 'Waffle & Whisk — Cart 03', 'Dispatched', 'Afternoon van delivery', 'SEED-ORD-3', datetime('now', '-5 hours'), datetime('now', '-4 hours'), datetime('now', '-40 minutes'))`,
-    [branchIds['WW-003']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Pure Amber Maple Syrup', '/assets/maple-syrup.svg', 2, 'Litres')`, [ord3, matIds['MAT-011']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 03', 'Submitted via Waffle HQ')`, [ord3]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Preparing', 'Dispatched', 'Main Admin', 'Out for delivery')`, [ord3]);
-
-  const ord4 = dbQuery.run(
-    `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, approved_at, preparing_at, dispatched_at, delivered_at, delivered_by_name)
-     VALUES ('WW-ORD-0004', ?, 'Waffle & Whisk — Cart 04', 'Delivered', 'Weekend prep', 'SEED-ORD-4', datetime('now', '-1 day'), datetime('now', '-23 hours'), datetime('now', '-22 hours'), datetime('now', '-20 hours'), 'Waffle & Whisk — Cart 04')`,
-    [branchIds['WW-004']]
-  ).lastInsertRowid;
-  dbQuery.run(`INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, 'Beverage Paper Cups', '/assets/paper-cups.svg', 4, 'Packets')`, [ord4, matIds['MAT-014']]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, NULL, 'Order Placed', 'Waffle & Whisk — Cart 04', 'Submitted via Waffle HQ')`, [ord4]);
-  dbQuery.run(`INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, 'Dispatched', 'Delivered', 'Waffle & Whisk — Cart 04', 'Confirmed receipt')`, [ord4]);
+  seedOrder(1, 'WW-004', 'Weekend prep', [['MAT-014', 4]], [
+    ['Order Placed', '-26 hours', 'BRANCH'],
+    ['Approved', '-24 hours', 'HQ'],
+    ['Preparing', '-23 hours', 'HQ'],
+    ['Dispatched', '-22 hours', 'HQ'],
+    ['Delivered', '-20 hours', 'BRANCH'],
+  ]);
+  const ord3 = seedOrder(2, 'WW-003', 'Afternoon van delivery', [['MAT-011', 2]], [
+    ['Order Placed', '-6 hours', 'BRANCH'],
+    ['Approved', '-5 hours', 'HQ'],
+    ['Preparing', '-4 hours', 'HQ'],
+    ['Dispatched', '-40 minutes', 'HQ', 'Out for delivery'],
+  ]);
+  seedOrder(3, 'WW-001', 'Morning rush replenishment', [['MAT-001', 5], ['MAT-004', 5]], [
+    ['Order Placed', '-3 hours', 'BRANCH'],
+    ['Approved', '-2 hours', 'HQ'],
+    ['Preparing', '-1 hours', 'HQ', 'Packing crates in warehouse'],
+  ]);
+  const ord2 = seedOrder(4, 'WW-002', 'Need chilled milk and boxes before 4 PM', [['MAT-006', 4], ['MAT-013', 2]], [
+    ['Order Placed', '-25 minutes', 'BRANCH'],
+  ]);
 
   // Seed Notifications
   dbQuery.run(
-    `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message) VALUES ('ADMIN', 'ORDER_NEW', ?, 'New order WW-ORD-0002', 'Waffle & Whisk — Cart 02 ordered Fresh Whole Milk (4 Litres) and Waffle Packaging Boxes (2 Boxes).')`,
+    `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message) VALUES ('ADMIN', 'ORDER_NEW', ?, 'New order WW-ORD-0004', 'Waffle & Whisk — Cart 02 ordered Fresh Whole Milk (4 Litres) and Waffle Packaging Boxes (2 Boxes).')`,
     [ord2]
   );
   dbQuery.run(
@@ -1277,10 +1333,9 @@ function seedHqData() {
     [matIds['MAT-010']]
   );
   dbQuery.run(
-    `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message) VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, 'WW-ORD-0003 is on the way!', 'Your order has been dispatched from the central warehouse.')`,
+    `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message) VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, 'WW-ORD-0002 is on the way', 'Your order has been dispatched from the central warehouse.')`,
     [branchIds['WW-003'], ord3]
   );
 
-  saveDb();
   console.log('Waffle HQ central inventory & branch accounts seeded!');
 }

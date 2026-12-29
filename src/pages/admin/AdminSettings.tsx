@@ -1,108 +1,140 @@
-import React, { useEffect, useState } from 'react';
-import { Save, CheckCircle2 } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/services/api';
 import { BrandLogo } from '@/components/BrandIllustration';
 import { Button } from '@/components/ui/button';
+import { TextField } from '@/components/ui/field';
+import { GstForm, GstSettings, STATUS } from '@/components/admin/GstSettings';
+import { PasswordForm } from '@/components/PasswordForm';
+import { ChangeBar, Notice, SubPageHeader, useFeedback } from '@/components/shared';
 import { PageTransition } from '@/components/MotionPrimitives';
+import { dateInText } from '@/lib/format';
+import { BusinessSettings } from '@/types';
+import { STATES } from '../../../shared/gst';
+
+interface Form extends GstForm {
+  business_name: string;
+  logo_url: string;
+  address: string;
+  phone: string;
+  email: string;
+}
+
+const formOf = (s: BusinessSettings | null): Form => ({
+  address: s?.address || '',
+  phone: s?.phone || '',
+  email: s?.email || '',
+  business_name: s?.business_name || '',
+  logo_url: s?.logo_url || '',
+  gst_status: s?.gst_status || 'UNCONFIRMED',
+  gstin: s?.gstin || '',
+  state_code: s?.state_code || '',
+  price_includes_gst: !!s?.price_includes_gst,
+});
+
+const LABELS: Record<keyof Form, string> = {
+  address: 'Address',
+  phone: 'Phone',
+  email: 'Email',
+  business_name: 'Brand name',
+  logo_url: 'Logo',
+  gst_status: 'GST status',
+  gstin: 'GSTIN',
+  state_code: 'State',
+  price_includes_gst: 'Selling prices',
+};
+
+const describe = (key: keyof Form, value: Form[keyof Form]) => {
+  if (key === 'gst_status') return STATUS.find(([id]) => id === value)?.[1];
+  if (key === 'state_code') return STATES[value as string] || 'empty';
+  if (key === 'price_includes_gst') return value ? 'GST included' : 'GST added on top';
+  return value || 'empty';
+};
 
 export const AdminSettings: React.FC = () => {
   const { settings, updateSettingsState } = useAuth();
-  const [businessName, setBusinessName] = useState('Waffle & Whisk');
-  const [logoUrl, setLogoUrl] = useState('/waffle_logo.png');
-  const [address, setAddress] = useState('');
-  const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
+  const { toast } = useFeedback();
+  const saved = useMemo(() => formOf(settings), [settings]);
+  const [form, setForm] = useState<Form>(saved);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
+  const [backups, setBackups] = useState<{ count: number; last: string | null } | null>(null);
   useEffect(() => {
-    if (settings) {
-      setBusinessName(settings.business_name || 'Waffle & Whisk');
-      setLogoUrl(settings.logo_url || '/waffle_logo.png');
-      setAddress(settings.address || '');
-      setPhone(settings.phone || '');
-      setEmail(settings.email || '');
-    }
-  }, [settings]);
+    api.getBackups().then(setBackups, () => {});
+  }, []);
+  useEffect(() => setForm(saved), [saved]);
 
-  const handleSave = async (e: React.FormEvent) => {
+  const changed = (Object.keys(LABELS) as Array<keyof Form>).filter((k) => form[k] !== saved[k]);
+  const dirty = changed.length > 0;
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  const change = (changes: Partial<Form>) => setForm((f) => ({ ...f, ...changes }));
+  const save = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!dirty) return;
     setSaving(true);
-    setSaved(false);
+    setError(null);
     try {
-      const updated = await api.updateSettings({
-        business_name: businessName,
-        logo_url: logoUrl,
-        address,
-        phone,
-        email,
-      });
-      updateSettingsState(updated);
-      setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
+      updateSettingsState(await api.updateSettings(Object.fromEntries(changed.map((k) => [k, form[k]]))));
+      toast('Settings saved.');
+    } catch (err: any) {
+      setError(err.message);
     } finally {
       setSaving(false);
     }
   };
 
+  const field = (key: 'address' | 'phone' | 'email' | 'business_name' | 'logo_url', props: { type?: string; required?: boolean; className?: string } = {}) => (
+    <TextField label={LABELS[key]} value={form[key]} onChange={(e) => change({ [key]: e.target.value })} {...props} />
+  );
+
   return (
-    <PageTransition className="max-w-3xl mx-auto space-y-5">
-      <div>
-        <h2 className="font-display font-bold text-2xl text-dark-chocolate">Settings</h2>
-        <p className="text-xs text-chocolate-500 mt-0.5">Waffle HQ central warehouse identity and contact details.</p>
-      </div>
-
-      {saved && (
-        <div className="p-3.5 rounded-2xl bg-pistachio-green/70 border border-emerald-300 text-emerald-950 text-xs font-bold flex items-center space-x-2">
-          <CheckCircle2 className="w-4 h-4" />
-          <span>Settings updated!</span>
-        </div>
+    <>
+      <PageTransition className="space-y-4 md:space-y-5 max-md:pb-6">
+        <SubPageHeader title="Settings" description="Branches see the warehouse contact details on their profile page." parent={{ to: '/admin/more', label: 'More' }} hideParent />
+        <form id="settings-form" onSubmit={save} className="grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-5 items-start">
+          <section className="panel p-4 md:p-7 space-y-3 md:space-y-4">
+            <h2 className="section-title">Central warehouse</h2>
+            {field('address')}
+            {field('phone', { type: 'tel' })}
+            {field('email', { type: 'email' })}
+            {field('business_name', { required: true })}
+            <div className="flex items-center gap-4">
+              {field('logo_url', { className: 'flex-1' })}
+              <BrandLogo key={form.logo_url} logoUrl={form.logo_url} className="w-12 h-12 rounded-full" />
+            </div>
+          </section>
+          <GstSettings value={form} onChange={change} />
+        </form>
+        <PasswordForm />
+        {backups && (
+          <section className="panel p-4 md:p-7">
+            <h2 className="section-title">Backups</h2>
+            <p className="text-sm text-chocolate-700 mt-1">
+              {backups.last
+                ? `Last backup: ${dateInText(backups.last)}. The server makes one every day and keeps the newest 14 (${backups.count} so far).`
+                : 'There is no backup yet. Check the server log if this stays here.'}
+            </p>
+          </section>
+        )}
+        {error && <Notice>{error}</Notice>}
+      </PageTransition>
+      {dirty && (
+        <ChangeBar
+          title={`${changed.length} ${changed.length === 1 ? 'change' : 'changes'} not saved`}
+          hint={changed.length === 1 ? `${LABELS[changed[0]]} was ${describe(changed[0], saved[changed[0]])}` : changed.map((k) => LABELS[k]).join(', ')}
+        >
+          <Button variant="outline" className="md:bg-transparent md:text-vanilla-100 md:border-transparent md:hover:bg-white/10" onClick={() => { setForm(saved); setError(null); }}>Discard</Button>
+          <Button type="submit" form="settings-form" disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</Button>
+        </ChangeBar>
       )}
-
-      <form onSubmit={handleSave} className="bg-milk-white rounded-[22px] border border-vanilla-300/80 p-6 shadow-soft space-y-4">
-        <div className="flex items-center justify-between pb-3 border-b border-vanilla-200">
-          <span className="font-bold text-sm text-dark-chocolate">Brand Identity</span>
-          <div className="w-11 h-11 rounded-xl bg-vanilla-100 border border-vanilla-200 p-1">
-            <BrandLogo logoUrl={logoUrl} className="w-full h-full" />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-chocolate-700 mb-1">Brand Name</label>
-            <input type="text" value={businessName} onChange={(e) => setBusinessName(e.target.value)} className="w-full px-3.5 py-2 text-xs rounded-btn border border-vanilla-300" />
-          </div>
-          <div>
-            <label className="block text-xs font-bold text-chocolate-700 mb-1">Logo Path</label>
-            <input type="text" value={logoUrl} onChange={(e) => setLogoUrl(e.target.value)} className="w-full px-3.5 py-2 text-xs rounded-btn border border-vanilla-300" />
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-xs font-bold text-chocolate-700 mb-1">Central Warehouse Address</label>
-          <input type="text" value={address} onChange={(e) => setAddress(e.target.value)} className="w-full px-3.5 py-2 text-xs rounded-btn border border-vanilla-300" />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-chocolate-700 mb-1">Support Phone</label>
-            <input type="text" value={phone} onChange={(e) => setPhone(e.target.value)} className="w-full px-3.5 py-2 text-xs rounded-btn border border-vanilla-300" />
-          </div>
-          <div>
-            <label className="block text-xs font-bold text-chocolate-700 mb-1">Operations Email</label>
-            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full px-3.5 py-2 text-xs rounded-btn border border-vanilla-300" />
-          </div>
-        </div>
-
-        <div className="pt-2 flex justify-end">
-          <Button type="submit" disabled={saving}>
-            <Save className="w-3.5 h-3.5" />
-            <span>{saving ? 'Saving...' : 'Save Settings'}</span>
-          </Button>
-        </div>
-      </form>
-    </PageTransition>
+    </>
   );
 };
 

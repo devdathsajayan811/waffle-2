@@ -2,7 +2,13 @@ import { Router, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
+import { BLOCKED_PASSWORD_MESSAGE, isBlockedPassword } from '../security.js';
 import { broadcastEvent } from '../events.js';
+import { endSessions } from '../session.js';
+import { HttpError, sendError, text } from '../http.js';
+import { shopTax } from '../pricing.js';
+import { STATES, gstinProblem, indianMobile, looksLikePhone } from '../../shared/gst.js';
+import { presentMaterial } from './hqInventory.js';
 
 const router = Router();
 
@@ -15,15 +21,29 @@ router.get('/overview', authenticateToken, requireRole('ADMIN'), (_req: Authenti
     dbQuery.get(`SELECT COUNT(*) as c FROM hq_orders WHERE status IN ('Order Placed', 'Approved', 'Preparing')`)?.c || 0
   );
 
-  const alerts = dbQuery.all(
-    `SELECT m.id, m.sku, m.name, m.category, m.image_path, m.unit, m.low_stock_threshold,
-            ci.physical_quantity, ci.reserved_quantity,
-            ROUND(ci.physical_quantity - ci.reserved_quantity, 4) as available_quantity
-     FROM hq_materials m
-     JOIN central_inventory ci ON ci.material_id = m.id
-     WHERE m.is_active = 1 AND ROUND(ci.physical_quantity - ci.reserved_quantity, 4) <= m.low_stock_threshold
-     ORDER BY available_quantity ASC`
+  const { gst_status } = shopTax();
+  const alerts = dbQuery
+    .all(
+      `SELECT m.*, ci.physical_quantity, ci.reserved_quantity
+       FROM hq_materials m JOIN central_inventory ci ON ci.material_id = m.id
+       WHERE m.is_active = 1 ORDER BY m.name COLLATE NOCASE`
+    )
+    .map((r) => presentMaterial(r, 'ADMIN', gst_status))
+    .filter((m) => m.stock_status !== 'Available')
+    .sort((a, b) => a.orderable_quantity - b.orderable_quantity);
+
+  const statusCounts = Object.fromEntries(
+    dbQuery.all(`SELECT status, COUNT(*) as c FROM hq_orders GROUP BY status`).map((r) => [r.status, Number(r.c)])
   );
+
+  // Everything the warehouse still has to act on, oldest first
+  const queue = dbQuery
+    .all(
+      `SELECT o.*, b.branch_code, b.name as branch_name
+       FROM hq_orders o JOIN hq_branches b ON o.branch_id = b.id
+       WHERE o.status IN ('Order Placed', 'Approved', 'Preparing') ORDER BY o.id ASC`
+    )
+    .map((o) => ({ ...o, items: dbQuery.all(`SELECT * FROM hq_order_items WHERE order_id = ?`, [o.id]) }));
 
   const recentOrders = dbQuery.all(
     `SELECT o.*, b.branch_code, b.name as branch_name
@@ -52,6 +72,8 @@ router.get('/overview', authenticateToken, requireRole('ADMIN'), (_req: Authenti
       lowStockCount: alerts.length,
     },
     alerts,
+    statusCounts,
+    queue,
     recentOrders,
     branches,
   });
@@ -119,48 +141,94 @@ router.get('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
   });
 });
 
+/** Who the branch belongs to and, for a customer, what a bill needs. On edit, anything not supplied keeps its value. */
+function readOwner(body: any, existing?: any) {
+  const pick = (key: string): string => (body[key] !== undefined ? text(body[key]) : (existing?.[key] ?? ''));
+  const ownership = pick('ownership');
+  if (ownership !== 'OWN' && ownership !== 'CUSTOMER') {
+    throw new HttpError(400, 'Choose whether this is your own cart or a separate business.');
+  }
+  const owner = {
+    ownership,
+    legal_name: pick('legal_name'),
+    gstin: pick('gstin').toUpperCase(),
+    state_code: pick('state_code'),
+    billing_address: pick('billing_address'),
+    whatsapp: pick('whatsapp'),
+  };
+  if (owner.state_code && !STATES[owner.state_code]) throw new HttpError(400, 'Please choose a state from the list.');
+  const problem = gstinProblem(owner.gstin, owner.state_code);
+  if (problem) throw new HttpError(400, problem);
+  if (owner.whatsapp) {
+    const mobile = indianMobile(owner.whatsapp);
+    if (!mobile) throw new HttpError(400, 'WhatsApp number must be a 10-digit Indian mobile number.');
+    owner.whatsapp = mobile;
+  }
+  if (ownership === 'CUSTOMER') {
+    if (!owner.state_code) throw new HttpError(400, "Choose the customer's state. It decides which GST applies.");
+    if (!owner.whatsapp) throw new HttpError(400, 'Add a WhatsApp number. Bills will be sent to it.');
+  }
+  return owner;
+}
+
+function assertPhone(phone: string) {
+  if (phone && !looksLikePhone(phone)) throw new HttpError(400, "That phone number doesn't look right.");
+}
+
+/** Sign-in accepts a username, an email or a branch ID, so no value may be shared between accounts. */
+function assertSignInFree(value: string, label: string) {
+  const taken =
+    dbQuery.get(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)`, [value, value]) ||
+    dbQuery.get(`SELECT id FROM hq_branches WHERE LOWER(branch_code) = LOWER(?)`, [value]);
+  if (taken) throw new HttpError(409, `${label} "${value}" is already in use.`);
+}
+
+function nextBranchCode(): string {
+  let n = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as m FROM hq_branches`)?.m || 0) + 1;
+  while (dbQuery.get(`SELECT id FROM hq_branches WHERE branch_code = ?`, [`WW-${String(n).padStart(3, '0')}`])) n++;
+  return `WW-${String(n).padStart(3, '0')}`;
+}
+
 // POST create new branch + login credentials (Admin Only)
 router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
-  const { name, branch_code, location, contact_person, phone, username, email, password } = req.body;
-  if (!name || !location || !contact_person || !username || !password) {
-    return res.status(400).json({ error: 'Branch name, location, contact person, login ID, and password are required' });
+  const [name, location, contact, phone] = ['name', 'location', 'contact_person', 'phone'].map((k) => text(req.body[k]));
+  const username = text(req.body.username).toLowerCase();
+  const password = String(req.body.password ?? '');
+
+  if (!name || !location || !contact || !username) {
+    return res.status(400).json({ error: 'Branch name, location, contact person and login username are required.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  if (isBlockedPassword(password)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
+
+  try {
+    assertPhone(phone);
+    const owner = readOwner(req.body);
+    const created = dbQuery.transaction(() => {
+      const code = text(req.body.branch_code).toUpperCase() || nextBranchCode();
+      const email = text(req.body.email).toLowerCase() || `${username}@waffleandwhisk.com`;
+      assertSignInFree(code, 'Branch ID');
+      assertSignInFree(username, 'Username');
+      assertSignInFree(email, 'Email');
+
+      const branchId = dbQuery.run(
+        `INSERT INTO hq_branches (branch_code, name, location, contact_person, phone, status, ownership, legal_name, gstin, state_code, billing_address, whatsapp)
+         VALUES (?, ?, ?, ?, ?, 'Active', ?, ?, ?, ?, ?, ?)`,
+        [code, name, location, contact, phone, owner.ownership, owner.legal_name, owner.gstin, owner.state_code, owner.billing_address, owner.whatsapp]
+      ).lastInsertRowid;
+      dbQuery.run(
+        `INSERT INTO users (name, email, username, phone, password_hash, role, status, branch_id)
+         VALUES (?, ?, ?, ?, ?, 'BRANCH', 'ACTIVE', ?)`,
+        [name, email, username, phone, bcrypt.hashSync(password, 10), branchId]
+      );
+      return dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [branchId]);
+    });
+
+    broadcastEvent('branch:updated', { branch_id: created.id }, { role: 'ADMIN' });
+    return res.status(201).json(created);
+  } catch (err) {
+    return sendError(res, err, 'Failed to create branch');
   }
-
-  const nextIdx = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as m FROM hq_branches`)?.m || 0) + 1;
-  const code = (branch_code || `WW-${String(nextIdx).padStart(3, '0')}`).trim().toUpperCase();
-
-  if (dbQuery.get(`SELECT id FROM hq_branches WHERE branch_code = ?`, [code])) {
-    return res.status(400).json({ error: `Branch ID '${code}' already exists.` });
-  }
-  const cleanUser = username.trim().toLowerCase();
-  const cleanEmail = (email || `${cleanUser}@waffleandwhisk.com`).trim().toLowerCase();
-
-  if (dbQuery.get(`SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?`, [cleanUser, cleanEmail])) {
-    return res.status(400).json({ error: 'Login username or email is already in use.' });
-  }
-
-  const created = dbQuery.transaction(() => {
-    const bRes = dbQuery.run(
-      `INSERT INTO hq_branches (branch_code, name, location, contact_person, phone, status) VALUES (?, ?, ?, ?, ?, 'Active')`,
-      [code, name.trim(), location.trim(), contact_person.trim(), phone || '']
-    );
-    const branchId = bRes.lastInsertRowid;
-    const hash = bcrypt.hashSync(password, 10);
-
-    dbQuery.run(
-      `INSERT INTO users (name, email, username, phone, password_hash, role, status, branch_id)
-       VALUES (?, ?, ?, ?, ?, 'BRANCH', 'ACTIVE', ?)`,
-      [name.trim(), cleanEmail, cleanUser, phone || '', hash, branchId]
-    );
-
-    return dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [branchId]);
-  });
-
-  broadcastEvent('branch:updated', { branch_id: created.id });
-  return res.status(201).json(created);
 });
 
 // PUT edit branch or toggle Active/Inactive (Admin Only)
@@ -169,43 +237,68 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
   const existing = dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [branchId]);
   if (!existing) return res.status(404).json({ error: 'Branch not found' });
 
-  const { name, location, contact_person, phone, status } = req.body;
-  const nextStatus = status === 'Inactive' ? 'Inactive' : status === 'Active' ? 'Active' : existing.status;
+  const { status } = req.body;
+  if (status !== undefined && status !== 'Active' && status !== 'Inactive') {
+    return res.status(400).json({ error: 'Status must be Active or Inactive.' });
+  }
+  const nextStatus = status ?? existing.status;
+  const [name, location, contact] = ['name', 'location', 'contact_person'].map((k) => text(req.body[k]) || existing[k]);
+  const phone = req.body.phone !== undefined ? text(req.body.phone) : existing.phone;
+  let owner: ReturnType<typeof readOwner>;
+  try {
+    if (phone !== existing.phone) assertPhone(phone);
+    owner = readOwner(req.body, existing);
+  } catch (err) {
+    return sendError(res, err, 'Failed to update branch');
+  }
 
   dbQuery.transaction(() => {
-    dbQuery.run(
-      `UPDATE hq_branches SET name = ?, location = ?, contact_person = ?, phone = ?, status = ? WHERE id = ?`,
-      [
-        name ? name.trim() : existing.name,
-        location ? location.trim() : existing.location,
-        contact_person ? contact_person.trim() : existing.contact_person,
-        phone !== undefined ? phone : existing.phone,
-        nextStatus,
-        branchId,
-      ]
-    );
-
-    dbQuery.run(
-      `UPDATE users SET status = ?, name = ? WHERE branch_id = ? AND role = 'BRANCH'`,
-      [nextStatus === 'Active' ? 'ACTIVE' : 'DISABLED', name ? name.trim() : existing.name, branchId]
-    );
+    dbQuery.run(`UPDATE hq_branches SET name = ?, location = ?, contact_person = ?, phone = ?, status = ?,
+       ownership = ?, legal_name = ?, gstin = ?, state_code = ?, billing_address = ?, whatsapp = ? WHERE id = ?`, [
+      name,
+      location,
+      contact,
+      phone,
+      nextStatus,
+      owner.ownership,
+      owner.legal_name,
+      owner.gstin,
+      owner.state_code,
+      owner.billing_address,
+      owner.whatsapp,
+      branchId,
+    ]);
+    dbQuery.run(`UPDATE users SET status = ?, name = ? WHERE branch_id = ? AND role = 'BRANCH'`, [
+      nextStatus === 'Active' ? 'ACTIVE' : 'DISABLED',
+      name,
+      branchId,
+    ]);
   });
 
-  broadcastEvent('branch:updated', { branch_id: branchId, status: nextStatus });
+  broadcastEvent('branch:updated', { branch_id: branchId, status: nextStatus }, { branchId });
+  // After the event above, so open pages learn why they were signed out
+  if (nextStatus === 'Inactive' && existing.status === 'Active') {
+    for (const u of dbQuery.all(`SELECT id FROM users WHERE branch_id = ? AND role = 'BRANCH'`, [branchId])) endSessions(u.id);
+  }
   return res.json(dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [branchId]));
 });
 
 // POST reset branch password (Admin Only)
 router.post('/:id/reset-password', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const branchId = Number(req.params.id);
-  const { new_password } = req.body;
-  if (!new_password || new_password.length < 6) {
+  const new_password = String(req.body.new_password ?? '');
+  if (new_password.length < 6) {
     return res.status(400).json({ error: 'New password must be at least 6 characters' });
   }
+  if (isBlockedPassword(new_password)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
   const user = dbQuery.get(`SELECT id FROM users WHERE branch_id = ? AND role = 'BRANCH'`, [branchId]);
   if (!user) return res.status(404).json({ error: 'Branch login account not found' });
 
-  dbQuery.run(`UPDATE users SET password_hash = ? WHERE id = ?`, [bcrypt.hashSync(new_password, 10), user.id]);
+  const hash = bcrypt.hashSync(new_password, 10);
+  dbQuery.transaction(() => {
+    dbQuery.run(`UPDATE users SET password_hash = ? WHERE id = ?`, [hash, user.id]);
+    endSessions(user.id);
+  });
   return res.json({ message: 'Branch login password reset successfully' });
 });
 
