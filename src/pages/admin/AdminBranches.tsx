@@ -1,29 +1,65 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Plus } from 'lucide-react';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '@/services/api';
 import { HqBranch } from '@/types';
 import { useRealtime } from '@/hooks/useRealtime';
 import { BrandIllustration } from '@/components/BrandIllustration';
+import { Icon } from '@/components/Icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Modal } from '@/components/Modal';
-import { LoadError, Notice, PageHeader, useFeedback } from '@/components/shared';
+import { EmptyState, FilterTabs, LoadError, PageHeader, SearchInput } from '@/components/shared';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
-import { dateInText, shortBranch } from '@/lib/format';
+import { formatDateTime, shortBranch } from '@/lib/format';
 
-const EMPTY = { name: '', branch_code: '', location: '', contact_person: '', phone: '', username: '', email: '', password: '' };
+type Tab = 'all' | 'Active' | 'Inactive';
+
+const BranchCard: React.FC<{ branch: HqBranch }> = ({ branch: b }) => {
+  const navigate = useNavigate();
+  const name = shortBranch(b.name);
+  const [day, time] = b.last_order_date ? formatDateTime(b.last_order_date).split(', ') : ['', ''];
+  const last = !b.last_order_date ? ['None', 'Last order'] : day === 'Today' ? [time, 'Last today'] : [day, 'Last order'];
+  const code = `${b.branch_code}, ${b.ownership === 'CUSTOMER' ? 'separate business' : 'my own cart'}`;
+  return (
+    <li className="panel p-3.5 md:p-5 flex flex-col gap-3 md:gap-4">
+      <div className="flex items-start gap-3 md:gap-4">
+        <BrandIllustration name="food-cart" alt="" className="w-[60px] h-[60px] md:w-20 md:h-20 picture shrink-0" />
+        <div className="flex-1 min-w-0">
+          <h2 className="font-display font-bold text-lg md:text-xl leading-tight">{name}</h2>
+          <p className="text-xs md:text-sm text-chocolate-600 mt-0.5">{code}</p>
+          <p className="md:hidden text-xs text-chocolate-600">{b.location}</p>
+        </div>
+        <Badge tone={b.status === 'Active' ? 'green' : 'red'}>{b.status}</Badge>
+      </div>
+      <dl className="hidden md:grid grid-cols-2 gap-4 text-sm">
+        <div><dt className="text-xs text-chocolate-600">Location</dt><dd className="font-semibold mt-0.5">{b.location}</dd></div>
+        <div><dt className="text-xs text-chocolate-600">Contact</dt><dd className="font-semibold mt-0.5">{b.contact_person}{b.phone && <span className="block font-normal text-chocolate-600">{b.phone}</span>}</dd></div>
+      </dl>
+      <div className="inset px-3 md:px-4 py-2.5 flex items-center gap-3">
+        <dl className="flex-1 grid grid-cols-3 gap-2 tabular-nums">
+          {([[b.pending_orders || 0, 'Open orders'], [b.total_orders || 0, 'All orders'], last] as Array<[React.ReactNode, string]>).map(([value, label]) => (
+            <div key={label} className="flex flex-col-reverse">
+              <dt className="text-xs text-chocolate-600">{label}</dt>
+              <dd className="text-sm font-bold whitespace-nowrap">{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <Button size="sm" variant="outline" className="max-md:hidden" aria-label={`Open ${name}`} onClick={() => navigate(`/admin/branches/${b.id}`)}>Open</Button>
+      </div>
+      <div className="md:hidden flex items-center justify-between gap-3">
+        <p className="text-sm font-semibold">{b.contact_person}{b.phone && <span className="block text-xs font-normal text-chocolate-600">{b.phone}</span>}</p>
+        <Button size="sm" variant="outline" aria-label={`Open ${name}`} onClick={() => navigate(`/admin/branches/${b.id}`)}>Open</Button>
+      </div>
+    </li>
+  );
+};
 
 export const AdminBranches: React.FC = () => {
   const navigate = useNavigate();
-  const [params, setParams] = useSearchParams();
-  const { toast } = useFeedback();
+  const [params] = useSearchParams();
   const [branches, setBranches] = useState<HqBranch[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [createOpen, setCreateOpen] = useState(false);
-  const [form, setForm] = useState(EMPTY);
-  const [saving, setSaving] = useState(false);
-  const [formErr, setFormErr] = useState<string | null>(null);
+  const [tab, setTab] = useState<Tab>('all');
+  const [search, setSearch] = useState('');
 
   const load = async () => {
     try {
@@ -36,94 +72,44 @@ export const AdminBranches: React.FC = () => {
   useEffect(() => {
     load();
   }, []);
-  useEffect(() => {
-    if (params.get('action') !== 'new') return;
-    setCreateOpen(true);
-    setParams({}, { replace: true });
-  }, [params]);
   useRealtime((evt) => {
     if (['branch:updated', 'order:updated', 'focus:revalidate'].includes(evt)) load();
   });
 
-  const create = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormErr(null);
-    setSaving(true);
-    try {
-      const branch = await api.hqCreateBranch(form);
-      toast(`${shortBranch(branch.name)} is ready. They can sign in as ${branch.branch_code}.`);
-      setCreateOpen(false);
-      setForm(EMPTY);
-      navigate(`/admin/branches/${branch.id}`);
-    } catch (err: any) {
-      setFormErr(err.message);
-    } finally {
-      setSaving(false);
-    }
-  };
+  if (params.get('action') === 'new') return <Navigate to="/admin/branches/new" replace />;
 
-  const field = (key: keyof typeof EMPTY, label: string, props: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
-    <div>
-      <label htmlFor={`b-${key}`} className="label">{label}</label>
-      <input id={`b-${key}`} value={form[key]} onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))} className="field" {...props} />
-    </div>
-  );
+  const q = search.trim().toLowerCase();
+  const inTab = (t: Tab) => (branches || []).filter((b) => t === 'all' || b.status === t);
+  const shown = inTab(tab).filter((b) => !q || `${b.name} ${b.branch_code} ${b.location} ${b.contact_person} ${b.phone || ''}`.toLowerCase().includes(q));
 
   return (
-    <PageTransition className="space-y-5">
+    <PageTransition className="space-y-4 md:space-y-5">
       <PageHeader title="Branches" description="Each cart has its own sign-in and sees only its own orders.">
-        <Button onClick={() => setCreateOpen(true)}><Plus className="w-4 h-4" /> New branch</Button>
+        <Button onClick={() => navigate('/admin/branches/new')}><Icon name="plus" className="max-md:hidden" /> New branch</Button>
       </PageHeader>
+      <div className="flex flex-col lg:flex-row lg:items-center gap-3.5 lg:gap-6">
+        <SearchInput value={search} onChange={setSearch} placeholder="Name, ID or contact" className="lg:w-72 lg:order-last" />
+        <FilterTabs
+          className="lg:flex-1"
+          label="Filter branches"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'all', label: 'All', count: inTab('all').length },
+            { value: 'Active', label: 'Active', count: inTab('Active').length },
+            { value: 'Inactive', label: 'Inactive', count: inTab('Inactive').length },
+          ]}
+        />
+      </div>
 
       {error && <LoadError message={error} onRetry={load} />}
       {!branches ? (
         !error && <SkeletonCard className="h-64" />
+      ) : shown.length === 0 ? (
+        <div className="panel"><EmptyState title={q ? 'No branches match' : tab === 'Inactive' ? 'No inactive branches' : 'No branches yet'} /></div>
       ) : (
-        <ul className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {branches.map((b) => (
-            <li key={b.id}>
-              <Link to={`/admin/branches/${b.id}`} className="panel h-full p-5 flex gap-4 hover:border-waffle-600 transition-colors">
-                <BrandIllustration name="food-cart" alt="" className="w-20 h-20 rounded-xl shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <h2 className="section-title">{shortBranch(b.name)}</h2>
-                    {b.status !== 'Active' && <Badge tone="red">Inactive</Badge>}
-                  </div>
-                  <p className="text-sm text-chocolate-600">{b.branch_code}, {b.location}</p>
-                  <p className="text-sm text-chocolate-600">{b.contact_person}{b.phone && `, ${b.phone}`}</p>
-                  <p className="text-sm mt-3">
-                    <b className="tabular-nums">{b.pending_orders || 0}</b> open of <b className="tabular-nums">{b.total_orders || 0}</b>{' '}
-                    {b.total_orders === 1 ? 'order' : 'orders'}
-                    {b.last_order_date && <span className="text-chocolate-600">, last {dateInText(b.last_order_date)}</span>}
-                  </p>
-                </div>
-              </Link>
-            </li>
-          ))}
-        </ul>
+        <ul className="grid grid-cols-1 lg:grid-cols-2 gap-3 md:gap-4">{shown.map((b) => <BranchCard key={b.id} branch={b} />)}</ul>
       )}
-
-      <Modal isOpen={createOpen} onClose={() => setCreateOpen(false)} title="New branch" maxWidth="xl">
-        <form onSubmit={create} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {field('name', 'Branch name', { required: true, placeholder: 'Waffle & Whisk — Cart 05' })}
-            {field('branch_code', 'Branch ID', { placeholder: 'Automatic, e.g. WW-005' })}
-          </div>
-          {field('location', 'Location', { required: true, placeholder: 'Beachfront Walk, Bay 2' })}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {field('contact_person', 'Contact person', { required: true })}
-            {field('phone', 'Phone (optional)', { type: 'tel' })}
-            {field('username', 'Username for signing in', { required: true, placeholder: 'ww005', autoComplete: 'off' })}
-            {field('password', 'Starting password', { required: true, minLength: 6, type: 'password', placeholder: 'At least 6 characters', autoComplete: 'new-password' })}
-          </div>
-          {field('email', 'Email (optional)', { type: 'email' })}
-          {formErr && <Notice>{formErr}</Notice>}
-          <div className="pt-2 flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setCreateOpen(false)}>Go back</Button>
-            <Button type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create branch'}</Button>
-          </div>
-        </form>
-      </Modal>
     </PageTransition>
   );
 };

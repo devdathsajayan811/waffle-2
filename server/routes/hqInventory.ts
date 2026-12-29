@@ -1,6 +1,9 @@
 import { Router, Response } from 'express';
 import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
+import { shopTax } from '../pricing.js';
+import { GST_RATES, GstStatus } from '../../shared/gst.js';
+import { rupeesToPaise, saleProblem } from '../../shared/pricing.js';
 import { broadcastEvent } from '../events.js';
 import { HttpError, sendError, text } from '../http.js';
 import { CATEGORIES, UNITS, isCountedUnit, orderableQuantity, roundQty, stockStatus } from '../../shared/rules.js';
@@ -8,14 +11,19 @@ import { CATEGORIES, UNITS, isCountedUnit, orderableQuantity, roundQty, stockSta
 const router = Router();
 
 const MATERIAL_SELECT = `
-  SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ci.updated_at as stock_updated_at
+  SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ci.updated_at as stock_updated_at,
+         (SELECT sm.created_at FROM hq_stock_movements sm WHERE sm.material_id = m.id ORDER BY sm.created_at DESC, sm.id DESC LIMIT 1) as last_change_at,
+         (SELECT sm.responsible_account FROM hq_stock_movements sm WHERE sm.material_id = m.id ORDER BY sm.created_at DESC, sm.id DESC LIMIT 1) as last_change_by
   FROM hq_materials m
   JOIN central_inventory ci ON ci.material_id = m.id
 `;
 
-/** Shape a row for the API. Branches never see cost, physical or reserved figures. */
-export function presentMaterial(row: any, isAdmin: boolean) {
-  const { internal_cost, physical_quantity, reserved_quantity, stock_updated_at, created_at, ...rest } = row;
+type Viewer = 'ADMIN' | 'OWN' | 'CUSTOMER';
+
+/** Shape a row for the API. Branches never see cost, physical or reserved figures, and only customers see prices. */
+export function presentMaterial(row: any, viewer: Viewer, gstStatus: GstStatus) {
+  const { internal_cost, physical_quantity, reserved_quantity, stock_updated_at, created_at, price_paise, gst_rate, hsn_code, last_change_at, last_change_by, ...rest } = row;
+  const isAdmin = viewer === 'ADMIN';
   const available = Math.max(0, roundQty(Number(physical_quantity) - Number(reserved_quantity)));
   return {
     ...rest,
@@ -23,20 +31,30 @@ export function presentMaterial(row: any, isAdmin: boolean) {
     available_quantity: available,
     orderable_quantity: orderableQuantity(available, Number(row.quantity_increment)),
     stock_status: stockStatus(available, Number(row.low_stock_threshold), Number(row.quantity_increment)),
+    ...(viewer !== 'OWN' && {
+      price_paise,
+      gst_rate: isAdmin || gstStatus === 'REGULAR' ? gst_rate : null,
+      sale_problem: saleProblem(row, gstStatus),
+    }),
     ...(isAdmin && {
+      hsn_code,
       internal_cost: Number(internal_cost || 0),
       physical_quantity: Number(physical_quantity),
       reserved_quantity: Number(reserved_quantity),
+      last_change_at,
+      last_change_by,
     }),
   };
 }
 
-const loadMaterial = (id: number) => presentMaterial(dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [id]), true);
+const loadMaterial = (id: number) => presentMaterial(dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [id]), 'ADMIN', shopTax().gst_status);
 
 // GET shared central inventory (Role-filtered: BRANCH never sees internal_cost)
 router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { category, search, available_only, sort } = req.query;
   const isAdmin = req.user!.role === 'ADMIN';
+  const viewer: Viewer = isAdmin ? 'ADMIN' : req.user!.branch_ownership === 'CUSTOMER' ? 'CUSTOMER' : 'OWN';
+  const { gst_status } = shopTax();
 
   let sql = `${MATERIAL_SELECT} WHERE 1=1`;
   const params: any[] = [];
@@ -53,7 +71,7 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
   }
   sql += ` ORDER BY m.name COLLATE NOCASE ASC`;
 
-  let rows = dbQuery.all(sql, params).map((r) => presentMaterial(r, isAdmin));
+  let rows = dbQuery.all(sql, params).map((r) => presentMaterial(r, viewer, gst_status));
   if (available_only === 'true') rows = rows.filter((r) => r.orderable_quantity > 0);
   if (sort === 'low_first') rows.sort((a, b) => a.available_quantity - b.available_quantity);
   if (sort === 'high_first') rows.sort((a, b) => b.available_quantity - a.available_quantity);
@@ -64,7 +82,7 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
 router.get('/movements', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const { type, material_id, search } = req.query;
   let sql = `
-    SELECT sm.*, m.name as material_name, m.sku, m.unit,
+    SELECT sm.*, m.name as material_name, m.sku, m.unit, m.image_path,
            b.branch_code, b.name as branch_name,
            o.order_number
     FROM hq_stock_movements sm
@@ -107,6 +125,33 @@ function requireWhole(qty: number, unit: string, label: string) {
   }
 }
 
+/** Blank clears it, so an item can go back to "not priced". Not supplied keeps what is saved. */
+function readSelling(body: any, existing?: any) {
+  const supplied = (key: string) => body[key] !== undefined;
+  const blank = (key: string) => body[key] === null || text(body[key]) === '';
+
+  let price: number | null = existing?.price_paise ?? null;
+  if (supplied('selling_price')) {
+    price = blank('selling_price') ? null : rupeesToPaise(body.selling_price);
+    if (price === null && !blank('selling_price')) {
+      throw new HttpError(400, 'Selling price must be more than ₹0, with at most two decimals. Leave it blank if there is no price yet.');
+    }
+  }
+  let rate: number | null = existing?.gst_rate ?? null;
+  if (supplied('gst_rate')) {
+    rate = blank('gst_rate') ? null : Number(body.gst_rate);
+    if (rate !== null && rate !== existing?.gst_rate && !(GST_RATES as readonly number[]).includes(rate)) {
+      throw new HttpError(400, `GST rate must be one of ${GST_RATES.join('%, ')}%.`);
+    }
+  }
+  let hsn: string = existing?.hsn_code ?? '';
+  if (supplied('hsn_code')) {
+    hsn = text(body.hsn_code);
+    if (hsn && !/^(\d{4}|\d{6}|\d{8})$/.test(hsn)) throw new HttpError(400, 'HSN code must be 4, 6 or 8 digits.');
+  }
+  return { price, rate, hsn };
+}
+
 /** Validate create/edit input. On edit, anything not supplied keeps its existing value. */
 function readMaterial(body: any, existing?: any) {
   const pick = (key: string, fallback: unknown) => (body[key] !== undefined ? body[key] : existing ? existing[key] : fallback);
@@ -127,6 +172,7 @@ function readMaterial(body: any, existing?: any) {
   requireWhole(step, unit, 'Order step');
 
   return {
+    ...readSelling(body, existing),
     name,
     category,
     unit,
@@ -173,6 +219,55 @@ function changePhysical(matId: number, delta: number, type: 'Stock added' | 'Sto
   return loadMaterial(matId);
 }
 
+// POST save shelf counts (Admin Only). Each count names the figure it was checked against, and if any of those has
+// moved since, nothing is saved: a count must never silently overwrite a delivery or dispatch made meanwhile.
+router.post('/counts', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const rows: any[] = Array.isArray(req.body.counts) ? req.body.counts : [];
+    if (!rows.length) throw new HttpError(400, 'There are no counts to save.');
+    if (new Set(rows.map((r) => Number(r?.material_id))).size !== rows.length) {
+      throw new HttpError(400, 'Each ingredient can be counted only once.');
+    }
+
+    const updated = dbQuery.transaction(() => {
+      const work = rows.map((r) => {
+        const mat = dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [Number(r?.material_id)]);
+        if (!mat) throw new HttpError(404, 'Material not found');
+        const counted = readNumber(r.counted, `The count of ${mat.name}`, { min: 0 });
+        requireWhole(counted, mat.unit, `The count of ${mat.name}`);
+        const reason = text(r.reason);
+        if (!reason) throw new HttpError(400, `Say what happened to ${mat.name}.`);
+        return { mat, counted, expected: readNumber(r.expected, 'The figure you checked against', { min: 0 }), reason };
+      });
+
+      const conflicts = work
+        .filter(({ mat, expected }) => roundQty(Number(mat.physical_quantity)) !== expected)
+        .map(({ mat }) => ({
+          material_id: mat.id,
+          name: mat.name,
+          unit: mat.unit,
+          physical_quantity: Number(mat.physical_quantity),
+          changed_at: mat.last_change_at,
+          changed_by: mat.last_change_by,
+        }));
+      if (conflicts.length) {
+        throw new HttpError(409, `${conflicts.map((c) => c.name).join(', ')} changed while you were counting. Nothing was saved.`, { conflicts });
+      }
+
+      return work.map(({ mat, counted, reason }) => {
+        const delta = roundQty(counted - Number(mat.physical_quantity));
+        if (delta === 0) return loadMaterial(mat.id);
+        return changePhysical(mat.id, delta, 'Stock adjusted', req.user!.name, reason);
+      });
+    });
+
+    broadcastEvent('inventory:updated', { action: 'stock_counted' });
+    return res.json(updated);
+  } catch (err) {
+    return sendError(res, err, 'Failed to save the counts');
+  }
+});
+
 // POST create new raw material (Admin Only)
 router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -186,9 +281,9 @@ router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedReq
         throw new HttpError(409, `Material ID ${sku} is already in use.`);
       }
       const matId = dbQuery.run(
-        `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sku, m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost]
+        `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost, price_paise, gst_rate, hsn_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sku, m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost, m.price, m.rate, m.hsn]
       ).lastInsertRowid;
       dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [matId]);
       return initial > 0
@@ -220,9 +315,9 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
       const isActive = req.body.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
       dbQuery.run(
         `UPDATE hq_materials
-         SET name = ?, category = ?, description = ?, image_path = ?, unit = ?, quantity_increment = ?, low_stock_threshold = ?, internal_cost = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+         SET name = ?, category = ?, description = ?, image_path = ?, unit = ?, quantity_increment = ?, low_stock_threshold = ?, internal_cost = ?, price_paise = ?, gst_rate = ?, hsn_code = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
-        [m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost, isActive, matId]
+        [m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost, m.price, m.rate, m.hsn, isActive, matId]
       );
       return loadMaterial(matId);
     });

@@ -52,6 +52,9 @@ export function dayStartIso(day: string, addDays = 0): string | undefined {
 /** Branch names all start with the brand; the short form is what people actually say. */
 export const shortBranch = (name?: string | null) => (name || '').replace(/^Waffle & Whisk\s*[—-]\s*/, '') || 'Branch';
 
+/** Names are stored in full, as "Waffle & Whisk — Cart 05" */
+export const fullBranch = (name: string) => `Waffle & Whisk — ${shortBranch(name.trim())}`;
+
 /** "5 Kilograms" → "5 kg", "1 Bottles" → "1 bottle" */
 export function formatQty(qty: number, unit: string): string {
   const abbreviations: Record<string, string> = { Kilograms: 'kg', Grams: 'g', Litres: 'L', Millilitres: 'ml' };
@@ -60,6 +63,13 @@ export function formatQty(qty: number, unit: string): string {
   const singular: Record<string, string> = { Boxes: 'box', Bottles: 'bottle', Packets: 'packet', Pieces: 'piece' };
   return `${n} ${qty === 1 && singular[unit] ? singular[unit] : unit.toLowerCase()}`;
 }
+
+/** 11850 → "₹118.50" */
+export const formatMoney = (paise: number) =>
+  (paise / 100).toLocaleString('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: paise % 100 ? 2 : 0, maximumFractionDigits: 2 });
+
+/** "₹118.50 per bottle" */
+export const formatPrice = (paise: number, unit: string) => `${formatMoney(paise)} per ${formatQty(1, unit).replace(/^1 /, '')}`;
 
 export function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number | null | undefined>>) {
   const cell = (v: string | number | null | undefined) => {

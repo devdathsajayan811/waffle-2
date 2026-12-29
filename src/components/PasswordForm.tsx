@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
-import { api } from '@/services/api';
+import React, { useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import { api, setAuthToken } from '@/services/api';
 import { Button } from './ui/button';
+import { PasswordField } from './ui/field';
 import { Notice, useFeedback } from './shared';
 
 const EMPTY = { currentPassword: '', newPassword: '', confirmPassword: '' };
@@ -17,8 +19,9 @@ export const PasswordForm: React.FC = () => {
     setError(null);
     setSaving(true);
     try {
-      await api.changePassword(form);
-      toast('Password changed.');
+      // Every older session has just been ended; the new token keeps this one going
+      setAuthToken((await api.changePassword(form)).token);
+      toast('Password changed. Other devices are signed out.');
       setForm(EMPTY);
     } catch (err: any) {
       setError(err.message);
@@ -27,32 +30,34 @@ export const PasswordForm: React.FC = () => {
     }
   };
 
-  const input = (key: keyof typeof EMPTY, label: string, autoComplete: string) => (
-    <div>
-      <label htmlFor={key} className="label">{label}</label>
-      <input
-        id={key}
-        type="password"
-        required
-        minLength={key === 'currentPassword' ? undefined : 6}
-        autoComplete={autoComplete}
-        value={form[key]}
-        onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
-        className="field"
-      />
-    </div>
+  const field = (key: keyof typeof EMPTY, label: string, autoComplete: string) => (
+    <PasswordField
+      id={key}
+      label={label}
+      required
+      minLength={key === 'currentPassword' ? undefined : 6}
+      autoComplete={autoComplete}
+      value={form[key]}
+      onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
+    />
   );
 
+  // "Choose your own password" on the home page links straight here
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash === '#change-password') document.getElementById('currentPassword')?.focus();
+  }, [hash]);
+
   return (
-    <form onSubmit={submit} className="panel p-6 space-y-4">
+    <form onSubmit={submit} id="change-password" className="panel p-4 md:p-7 space-y-4 scroll-mt-28">
       <h2 className="section-title">Change password</h2>
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        {input('currentPassword', 'Current password', 'current-password')}
-        {input('newPassword', 'New password', 'new-password')}
-        {input('confirmPassword', 'New password again', 'new-password')}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 md:gap-4">
+        {field('currentPassword', 'Current password', 'current-password')}
+        {field('newPassword', 'New password', 'new-password')}
+        {field('confirmPassword', 'Repeat new password', 'new-password')}
       </div>
       {error && <Notice>{error}</Notice>}
-      <Button type="submit" variant="outline" disabled={saving}>{saving ? 'Changing…' : 'Change password'}</Button>
+      <Button type="submit" className="max-md:w-full" disabled={saving}>{saving ? 'Changing…' : 'Change password'}</Button>
     </form>
   );
 };

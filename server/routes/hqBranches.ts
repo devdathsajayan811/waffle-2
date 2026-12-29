@@ -4,7 +4,10 @@ import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
 import { BLOCKED_PASSWORD_MESSAGE, isBlockedPassword } from '../security.js';
 import { broadcastEvent } from '../events.js';
+import { endSessions } from '../session.js';
 import { HttpError, sendError, text } from '../http.js';
+import { shopTax } from '../pricing.js';
+import { STATES, gstinProblem, indianMobile, looksLikePhone } from '../../shared/gst.js';
 import { presentMaterial } from './hqInventory.js';
 
 const router = Router();
@@ -18,13 +21,14 @@ router.get('/overview', authenticateToken, requireRole('ADMIN'), (_req: Authenti
     dbQuery.get(`SELECT COUNT(*) as c FROM hq_orders WHERE status IN ('Order Placed', 'Approved', 'Preparing')`)?.c || 0
   );
 
+  const { gst_status } = shopTax();
   const alerts = dbQuery
     .all(
       `SELECT m.*, ci.physical_quantity, ci.reserved_quantity
        FROM hq_materials m JOIN central_inventory ci ON ci.material_id = m.id
        WHERE m.is_active = 1 ORDER BY m.name COLLATE NOCASE`
     )
-    .map((r) => presentMaterial(r, true))
+    .map((r) => presentMaterial(r, 'ADMIN', gst_status))
     .filter((m) => m.stock_status !== 'Available')
     .sort((a, b) => a.orderable_quantity - b.orderable_quantity);
 
@@ -137,6 +141,40 @@ router.get('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
   });
 });
 
+/** Who the branch belongs to and, for a customer, what a bill needs. On edit, anything not supplied keeps its value. */
+function readOwner(body: any, existing?: any) {
+  const pick = (key: string): string => (body[key] !== undefined ? text(body[key]) : (existing?.[key] ?? ''));
+  const ownership = pick('ownership');
+  if (ownership !== 'OWN' && ownership !== 'CUSTOMER') {
+    throw new HttpError(400, 'Choose whether this is your own cart or a separate business.');
+  }
+  const owner = {
+    ownership,
+    legal_name: pick('legal_name'),
+    gstin: pick('gstin').toUpperCase(),
+    state_code: pick('state_code'),
+    billing_address: pick('billing_address'),
+    whatsapp: pick('whatsapp'),
+  };
+  if (owner.state_code && !STATES[owner.state_code]) throw new HttpError(400, 'Please choose a state from the list.');
+  const problem = gstinProblem(owner.gstin, owner.state_code);
+  if (problem) throw new HttpError(400, problem);
+  if (owner.whatsapp) {
+    const mobile = indianMobile(owner.whatsapp);
+    if (!mobile) throw new HttpError(400, 'WhatsApp number must be a 10-digit Indian mobile number.');
+    owner.whatsapp = mobile;
+  }
+  if (ownership === 'CUSTOMER') {
+    if (!owner.state_code) throw new HttpError(400, "Choose the customer's state. It decides which GST applies.");
+    if (!owner.whatsapp) throw new HttpError(400, 'Add a WhatsApp number. Bills will be sent to it.');
+  }
+  return owner;
+}
+
+function assertPhone(phone: string) {
+  if (phone && !looksLikePhone(phone)) throw new HttpError(400, "That phone number doesn't look right.");
+}
+
 /** Sign-in accepts a username, an email or a branch ID, so no value may be shared between accounts. */
 function assertSignInFree(value: string, label: string) {
   const taken =
@@ -164,6 +202,8 @@ router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedReq
   if (isBlockedPassword(password)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
 
   try {
+    assertPhone(phone);
+    const owner = readOwner(req.body);
     const created = dbQuery.transaction(() => {
       const code = text(req.body.branch_code).toUpperCase() || nextBranchCode();
       const email = text(req.body.email).toLowerCase() || `${username}@waffleandwhisk.com`;
@@ -172,8 +212,9 @@ router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedReq
       assertSignInFree(email, 'Email');
 
       const branchId = dbQuery.run(
-        `INSERT INTO hq_branches (branch_code, name, location, contact_person, phone, status) VALUES (?, ?, ?, ?, ?, 'Active')`,
-        [code, name, location, contact, phone]
+        `INSERT INTO hq_branches (branch_code, name, location, contact_person, phone, status, ownership, legal_name, gstin, state_code, billing_address, whatsapp)
+         VALUES (?, ?, ?, ?, ?, 'Active', ?, ?, ?, ?, ?, ?)`,
+        [code, name, location, contact, phone, owner.ownership, owner.legal_name, owner.gstin, owner.state_code, owner.billing_address, owner.whatsapp]
       ).lastInsertRowid;
       dbQuery.run(
         `INSERT INTO users (name, email, username, phone, password_hash, role, status, branch_id)
@@ -203,14 +244,28 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
   const nextStatus = status ?? existing.status;
   const [name, location, contact] = ['name', 'location', 'contact_person'].map((k) => text(req.body[k]) || existing[k]);
   const phone = req.body.phone !== undefined ? text(req.body.phone) : existing.phone;
+  let owner: ReturnType<typeof readOwner>;
+  try {
+    if (phone !== existing.phone) assertPhone(phone);
+    owner = readOwner(req.body, existing);
+  } catch (err) {
+    return sendError(res, err, 'Failed to update branch');
+  }
 
   dbQuery.transaction(() => {
-    dbQuery.run(`UPDATE hq_branches SET name = ?, location = ?, contact_person = ?, phone = ?, status = ? WHERE id = ?`, [
+    dbQuery.run(`UPDATE hq_branches SET name = ?, location = ?, contact_person = ?, phone = ?, status = ?,
+       ownership = ?, legal_name = ?, gstin = ?, state_code = ?, billing_address = ?, whatsapp = ? WHERE id = ?`, [
       name,
       location,
       contact,
       phone,
       nextStatus,
+      owner.ownership,
+      owner.legal_name,
+      owner.gstin,
+      owner.state_code,
+      owner.billing_address,
+      owner.whatsapp,
       branchId,
     ]);
     dbQuery.run(`UPDATE users SET status = ?, name = ? WHERE branch_id = ? AND role = 'BRANCH'`, [
@@ -221,6 +276,10 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
   });
 
   broadcastEvent('branch:updated', { branch_id: branchId, status: nextStatus }, { branchId });
+  // After the event above, so open pages learn why they were signed out
+  if (nextStatus === 'Inactive' && existing.status === 'Active') {
+    for (const u of dbQuery.all(`SELECT id FROM users WHERE branch_id = ? AND role = 'BRANCH'`, [branchId])) endSessions(u.id);
+  }
   return res.json(dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [branchId]));
 });
 
@@ -235,7 +294,11 @@ router.post('/:id/reset-password', authenticateToken, requireRole('ADMIN'), (req
   const user = dbQuery.get(`SELECT id FROM users WHERE branch_id = ? AND role = 'BRANCH'`, [branchId]);
   if (!user) return res.status(404).json({ error: 'Branch login account not found' });
 
-  dbQuery.run(`UPDATE users SET password_hash = ? WHERE id = ?`, [bcrypt.hashSync(new_password, 10), user.id]);
+  const hash = bcrypt.hashSync(new_password, 10);
+  dbQuery.transaction(() => {
+    dbQuery.run(`UPDATE users SET password_hash = ? WHERE id = ?`, [hash, user.id]);
+    endSessions(user.id);
+  });
   return res.json({ message: 'Branch login password reset successfully' });
 });
 

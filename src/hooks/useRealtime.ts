@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
-import { getAuthToken } from '@/services/api';
+import { api, getAuthToken } from '@/services/api';
 
 type SyncListener = (eventName: string, data: any) => void;
 
@@ -28,7 +28,7 @@ function setConnected(next: boolean) {
   statusListeners.forEach((l) => l());
 }
 
-function start(token: string): () => void {
+function start(): () => void {
   let es: EventSource | null = null;
   let closed = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -68,8 +68,15 @@ function start(token: string): () => void {
       return;
     }
 
+    let ticket: string;
+    try {
+      ({ ticket } = await api.getStreamTicket());
+    } catch {
+      return dropped();
+    }
+    if (closed) return;
     lastHeard = Date.now();
-    es = new EventSource(`/api/hq/events?token=${encodeURIComponent(token)}`);
+    es = new EventSource(`/api/hq/events?ticket=${ticket}`);
     es.addEventListener('heartbeat', () => (lastHeard = Date.now()));
     es.addEventListener('connected', () => {
       setConnected(true);
@@ -141,7 +148,7 @@ function syncConnection() {
   const token = listeners.size ? getAuthToken() : null;
   if (token === activeToken) return;
   stop?.();
-  stop = token ? start(token) : null;
+  stop = token ? start() : null;
   activeToken = token;
 }
 

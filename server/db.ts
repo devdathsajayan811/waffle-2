@@ -1,194 +1,79 @@
-import initSqlJs, { Database } from 'sql.js';
+import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
-import { demoLoginsAllowed, hasDemoPassword, isBlockedPassword } from './security.js';
-import path from 'path';
 import fs from 'fs';
-import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
+import path from 'path';
+import { applyPendingRestore, backupIfDue, listBackups, scheduleBackups } from './backup.js';
+import { broadcastEvent } from './events.js';
+import { dbPath } from './paths.js';
+import { demoLoginsAllowed, hasDemoPassword, isBlockedPassword } from './security.js';
 
-const serverDir =
-  typeof __dirname !== 'undefined'
-    ? __dirname
-    : typeof import.meta !== 'undefined' && import.meta.url
-      ? path.dirname(fileURLToPath(import.meta.url))
-      : path.resolve(process.cwd(), 'server');
+let dbInstance: Database.Database | null = null;
 
-const isVercel = !!(process.env.VERCEL || process.env.NOW_BUILDER);
-const dbPath =
-  process.env.WAFFLE_DB_PATH || (isVercel ? '/tmp/waffle_wisk.db' : path.resolve(serverDir, '../waffle_wisk.db'));
-const uploadsDir = isVercel ? '/tmp/uploads' : path.resolve(serverDir, '../uploads');
-
-if (!fs.existsSync(uploadsDir)) {
-  try {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  } catch (e) {
-    console.warn('Could not create uploads dir:', e);
-  }
+function database(): Database.Database {
+  if (!dbInstance) throw new Error('Database not initialized');
+  return dbInstance;
 }
 
-let dbInstance: Database | null = null;
-let inTransaction = false;
-
-export function saveDb() {
-  if (dbInstance && !inTransaction) {
-    try {
-      const data = dbInstance.export();
-      const buffer = Buffer.from(data);
-      // Write beside the database, then swap it in, so a crash mid-write can't corrupt it
-      fs.writeFileSync(`${dbPath}.tmp`, buffer);
-      fs.renameSync(`${dbPath}.tmp`, dbPath);
-    } catch (err) {
-      console.error('DATABASE SAVE FAILED - recent changes exist in memory only:', err);
+function openDatabase(): Database.Database {
+  const exists = fs.existsSync(dbPath);
+  if (!exists) {
+    // An empty shop would hide the problem, and new orders would then pile up in the wrong file
+    if (!demoLoginsAllowed && listBackups().length > 0) {
+      throw new Error(`The database ${dbPath} is missing, but there are backups. Run "npm run restore -- latest", then start again.`);
     }
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    console.log(`Creating a new database at ${dbPath}`);
   }
-}
-
-export async function getDb(): Promise<Database> {
-  if (dbInstance) return dbInstance;
-
-  let SQL: any;
+  let db: Database.Database | undefined;
   try {
-    const wasmPath1 = path.resolve(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm');
-    const wasmPath2 = path.resolve(serverDir, '../node_modules/sql.js/dist/sql-wasm.wasm');
-    let wasmPath3 = '';
-    try {
-      const req = typeof require !== 'undefined' ? require : createRequire(import.meta.url);
-      wasmPath3 = req.resolve('sql.js/dist/sql-wasm.wasm');
-    } catch {
-      wasmPath3 = '';
-    }
-    let wasmBinary: Buffer | null = null;
-    for (const candidate of [wasmPath1, wasmPath2, wasmPath3]) {
-      if (candidate && fs.existsSync(candidate)) {
-        wasmBinary = fs.readFileSync(candidate);
-        break;
-      }
-    }
-
-    if (wasmBinary) {
-      SQL = await initSqlJs({
-        wasmBinary: wasmBinary.buffer.slice(
-          wasmBinary.byteOffset,
-          wasmBinary.byteOffset + wasmBinary.byteLength
-        ) as ArrayBuffer,
-      });
-    } else {
-      SQL = await initSqlJs({
-        locateFile: (file) => {
-          const wasmPath = path.resolve(process.cwd(), 'node_modules/sql.js/dist', file);
-          if (fs.existsSync(wasmPath)) return wasmPath;
-          return file;
-        },
-      });
-    }
+    db = new Database(dbPath, { timeout: 5000 });
+    // Every finished change is on the disk before the person is told it worked, even if the power fails
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = FULL');
+    // Off while old tables are rebuilt; initDb() turns it on
+    db.pragma('foreign_keys = OFF');
+    const check = db.pragma('quick_check', { simple: true });
+    if (check !== 'ok') throw new Error(String(check));
+    return db;
   } catch (err) {
-    console.warn('initSqlJs wasmBinary failed, trying fallback:', err);
-    SQL = await initSqlJs();
+    db?.close();
+    throw new Error(
+      `Could not open the database ${dbPath} (${err instanceof Error ? err.message : err}). Nothing was changed. If it is damaged, run "npm run restore -- latest", then start again.`
+    );
   }
-
-  const repoDbPath = path.resolve(process.cwd(), 'waffle_wisk.db');
-  const altRepoDbPath = path.resolve(serverDir, '../waffle_wisk.db');
-
-  let fileToLoad: string | null = null;
-  if (fs.existsSync(dbPath) || process.env.WAFFLE_DB_PATH) {
-    fileToLoad = fs.existsSync(dbPath) ? dbPath : null;
-  } else if (fs.existsSync(repoDbPath)) {
-    fileToLoad = repoDbPath;
-  } else if (fs.existsSync(altRepoDbPath)) {
-    fileToLoad = altRepoDbPath;
-  }
-
-  if (fileToLoad) {
-    try {
-      const filebuffer = fs.readFileSync(fileToLoad);
-      dbInstance = new SQL.Database(filebuffer);
-      if (isVercel && fileToLoad !== dbPath) {
-        try {
-          fs.writeFileSync(dbPath, filebuffer);
-        } catch (e) {
-          console.warn('Could not mirror bundled DB to /tmp:', e);
-        }
-      }
-    } catch (e) {
-      const backup = `${fileToLoad}.unreadable-${Date.now()}`;
-      fs.copyFileSync(fileToLoad, backup);
-      console.error(`Could not read the database. Kept a copy at ${backup} and started a fresh one:`, e);
-      dbInstance = new SQL.Database();
-    }
-  } else {
-    dbInstance = new SQL.Database();
-  }
-  return dbInstance!;
 }
+
+export function closeDb() {
+  dbInstance?.close();
+  dbInstance = null;
+}
+
+/** SQLite has no true/false or undefined. */
+const toSql = (params: any[]) => params.map((p) => (p === undefined ? null : typeof p === 'boolean' ? Number(p) : p));
 
 export const dbQuery = {
   all(sql: string, params: any[] = []): any[] {
-    if (!dbInstance) throw new Error('Database not initialized');
-    const sqlite = dbInstance;
-    const stmt = sqlite.prepare(sql);
-    stmt.bind(params);
-    const results: any[] = [];
-    while (stmt.step()) {
-      results.push(stmt.getAsObject());
-    }
-    stmt.free();
-    return results;
+    return database().prepare(sql).all(...toSql(params));
   },
 
   get(sql: string, params: any[] = []): any | undefined {
-    const results = this.all(sql, params);
-    return results.length > 0 ? results[0] : undefined;
+    return database().prepare(sql).get(...toSql(params));
   },
 
+  /** Throws if the change could not be saved, so nobody is told that a lost change worked. */
   run(sql: string, params: any[] = []): { lastInsertRowid: number; changes: number } {
-    if (!dbInstance) throw new Error('Database not initialized');
-    const sqlite = dbInstance;
-    sqlite.run(sql, params);
-
-    const res = sqlite.exec('SELECT last_insert_rowid() as id, changes() as cnt');
-    let lastInsertRowid = 0;
-    let changes = 0;
-    if (res && res.length > 0 && res[0].values && res[0].values.length > 0) {
-      lastInsertRowid = Number(res[0].values[0][0]);
-      changes = Number(res[0].values[0][1]);
-    }
-
-    saveDb();
-    return { lastInsertRowid, changes };
+    const result = database().prepare(sql).run(...toSql(params));
+    return { lastInsertRowid: Number(result.lastInsertRowid), changes: result.changes };
   },
 
-  exec(sql: string) {
-    if (!dbInstance) throw new Error('Database not initialized');
-    dbInstance.exec(sql);
-    saveDb();
-  },
-
+  /** All of it happens or none of it does. A transaction inside another joins the outer one. */
   transaction<T>(fn: () => T): T {
-    if (!dbInstance) throw new Error('Database not initialized');
-    if (inTransaction) {
-      return fn();
-    }
-    inTransaction = true;
-    dbInstance.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      dbInstance.exec('COMMIT');
-      inTransaction = false;
-      saveDb();
-      return result;
-    } catch (err) {
-      try {
-        dbInstance.exec('ROLLBACK');
-      } catch (_rollbackErr) {
-        // Ignore rollback failure
-      }
-      inTransaction = false;
-      throw err;
-    }
+    const db = database();
+    return db.inTransaction ? fn() : db.transaction(fn).immediate();
   },
 };
 
-function migrateUsersTableIfNeeded(sqlite: Database) {
+function migrateUsersTableIfNeeded(sqlite: Database.Database) {
   const tableInfo = dbQuery.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`);
   if (tableInfo && typeof tableInfo.sql === 'string' && !tableInfo.sql.includes('branch_id')) {
     console.log('Migrating users table to support 2-role Waffle HQ accounts (ADMIN, BRANCH)...');
@@ -213,7 +98,7 @@ function migrateUsersTableIfNeeded(sqlite: Database) {
 
     for (const u of existingUsers) {
       const nextRole = u.role === 'ADMIN' || u.role === 'SUPER_ADMIN' ? 'ADMIN' : 'BRANCH';
-      sqlite.run(
+      dbQuery.run(
         `INSERT INTO users_new (id, name, email, username, phone, password_hash, role, status, assigned_cart_id, branch_id, created_at, last_login)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -242,7 +127,11 @@ function migrateUsersTableIfNeeded(sqlite: Database) {
 
 export async function initDb() {
   console.log('Initializing Waffle HQ Database Schema...');
-  const sqlite = await getDb();
+  applyPendingRestore();
+  // Before anything below changes it. A failed backup must not keep the shop closed.
+  let backupError: unknown;
+  if (fs.existsSync(dbPath)) await backupIfDue().catch((err) => (backupError = err));
+  const sqlite = (dbInstance ??= openDatabase());
 
   sqlite.exec(`
     -- Users Table (Role A: ADMIN, Role B: BRANCH)
@@ -263,6 +152,10 @@ export async function initDb() {
   `);
 
   migrateUsersTableIfNeeded(sqlite);
+  // Raising an account's token_version cancels every login token it was given before
+  if (!dbQuery.all(`PRAGMA table_info(users)`).some((c) => c.name === 'token_version')) {
+    sqlite.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`);
+  }
 
   sqlite.exec(`
     -- Legacy & POS Tables (Preserved)
@@ -811,12 +704,76 @@ export async function initDb() {
     );
   `);
 
-  saveDb();
+  addSellingColumns();
+
   dbQuery.transaction(() => {
-    seedData();
-    seedHqData();
+    // Sample branches, stock and orders are for development only
+    if (demoLoginsAllowed) {
+      seedData();
+      seedHqData();
+    } else {
+      createLiveBasics();
+    }
+    // The sample GSTIN isn't this shop's, so it must never reach a bill
+    dbQuery.run(`UPDATE business_settings SET gstin = '' WHERE gstin = '27AABCT3518Q1ZB'`);
     retireLegacyAccounts();
     replaceDemoAdminPassword();
+  });
+  sqlite.pragma('foreign_keys = ON');
+
+  if (backupError) reportBackupFailure(backupError);
+  else await backupIfDue().catch(reportBackupFailure); // a brand-new database has none yet
+  scheduleBackups(reportBackupFailure);
+}
+
+/** Backups that stop working must not go unnoticed until one is needed. */
+function reportBackupFailure(err: unknown) {
+  console.error('BACKUP FAILED:', err);
+  if (dbQuery.get(`SELECT id FROM hq_notifications WHERE type = 'BACKUP_FAILED' AND is_read = 0`)) return;
+  dbQuery.run(
+    `INSERT INTO hq_notifications (recipient_role, type, title, message)
+     VALUES ('ADMIN', 'BACKUP_FAILED', 'Daily backup failed', 'Orders still work, but today''s data has no backup. Check the server log and disk space.')`
+  );
+  broadcastEvent('notification:created', {}, { role: 'ADMIN' });
+}
+
+/** Prices, tax and customer details came after the first databases were made. Money is in paise. */
+function addSellingColumns() {
+  const add = (table: string, columns: Record<string, string>) => {
+    const existing = new Set(dbQuery.all(`PRAGMA table_info(${table})`).map((c) => c.name));
+    for (const [name, type] of Object.entries(columns)) {
+      if (!existing.has(name)) database().exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
+  };
+  const amounts = { cgst_paise: 'INTEGER', sgst_paise: 'INTEGER', igst_paise: 'INTEGER', taxable_paise: 'INTEGER', total_paise: 'INTEGER' };
+
+  dbQuery.transaction(() => {
+    // NULL means "not decided yet", which is different from 0%
+    add('hq_materials', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: "TEXT NOT NULL DEFAULT ''" });
+    // Existing branches stay as they were: the shop's own carts, which are not charged
+    add('hq_branches', {
+      ownership: "TEXT NOT NULL DEFAULT 'OWN' CHECK(ownership IN ('OWN', 'CUSTOMER'))",
+      legal_name: "TEXT NOT NULL DEFAULT ''",
+      gstin: "TEXT NOT NULL DEFAULT ''",
+      state_code: "TEXT NOT NULL DEFAULT ''",
+      billing_address: "TEXT NOT NULL DEFAULT ''",
+      whatsapp: "TEXT NOT NULL DEFAULT ''",
+    });
+    add('business_settings', {
+      gst_status: "TEXT NOT NULL DEFAULT 'UNCONFIRMED'",
+      state_code: "TEXT NOT NULL DEFAULT ''",
+      price_includes_gst: 'INTEGER NOT NULL DEFAULT 0',
+    });
+    // Copied onto each order, so later changes to prices or settings never alter it
+    add('hq_orders', {
+      charge_type: "TEXT NOT NULL DEFAULT 'TRANSFER' CHECK(charge_type IN ('TRANSFER', 'SALE'))",
+      gst_status: 'TEXT',
+      price_includes_gst: 'INTEGER',
+      shop_state: 'TEXT',
+      place_state: 'TEXT',
+      ...amounts,
+    });
+    add('hq_order_items', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: 'TEXT', ...amounts });
   });
 }
 
@@ -848,7 +805,24 @@ function replaceDemoAdminPassword() {
     return;
   }
   const hash = bcrypt.hashSync(password, 10);
-  for (const a of admins) dbQuery.run('UPDATE users SET password_hash = ? WHERE id = ?', [hash, a.id]);
+  for (const a of admins) {
+    dbQuery.run('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', [hash, a.id]);
+  }
+}
+
+/** A new live site starts empty: one admin, and business details for them to fill in. Existing data is left alone. */
+function createLiveBasics() {
+  if (!dbQuery.get(`SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN')`)) {
+    // The demo password can't be used on a live site; replaceDemoAdminPassword() swaps it for ADMIN_PASSWORD
+    dbQuery.run(
+      `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES ('Main Admin', 'admin', 'admin', '', ?, 'ADMIN', 'ACTIVE')`,
+      [bcrypt.hashSync('admin123', 10)]
+    );
+  }
+  dbQuery.run(
+    `INSERT OR IGNORE INTO business_settings (id, business_name, logo_url, address, phone, email, gstin)
+     VALUES (1, 'Waffle & Whisk', '/waffle_logo.png', '', '', '', '')`
+  );
 }
 
 function seedData() {
@@ -1180,7 +1154,6 @@ function seedData() {
       ['WAREHOUSE_MANAGER', '2 pending cart restock requests', 'Riverside Express Cart #2 and Food Street Kiosk #1 are waiting for approval.', '/requests']
     );
 
-    saveDb();
     console.log('Waffle & Whisk operations seed complete!');
   }
 }
@@ -1364,6 +1337,5 @@ function seedHqData() {
     [branchIds['WW-003'], ord3]
   );
 
-  saveDb();
   console.log('Waffle HQ central inventory & branch accounts seeded!');
 }

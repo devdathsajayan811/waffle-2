@@ -31,16 +31,16 @@ export const OrderStatusTracker: React.FC<{ order: HqOrder; className?: string; 
   const v = VISUALS[order.status];
   return (
     <section className={cn('panel overflow-hidden', className)}>
-      <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-6">
-        <BrandIllustration name={v.image} alt="" className="w-24 h-24 shrink-0" />
+      <div className="p-4 md:p-6 flex items-center gap-4 md:gap-7">
+        <BrandIllustration name={v.image} alt="" className="w-[76px] h-[76px] md:w-28 md:h-28 picture p-1.5 md:p-2.5 shrink-0" />
         <div className="flex-1 min-w-0">
-          <h2 className="font-display font-bold text-xl text-dark-chocolate">{v.heading}</h2>
-          <p className="text-sm text-chocolate-600 mt-1">{v.text}</p>
+          <h2 className="font-display font-bold text-xl md:text-[28px] leading-tight">{v.heading}</h2>
+          <p className="text-sm text-chocolate-600 mt-1.5">{v.text}</p>
         </div>
-        {children && <div className="shrink-0">{children}</div>}
+        {children && <div className="hidden md:block shrink-0">{children}</div>}
       </div>
       {order.status !== 'Cancelled' && order.status !== 'Rejected' && (
-        <div className="px-5 sm:px-6 py-5 border-t border-vanilla-300">
+        <div className="px-4 md:px-6 pb-5 md:pt-5 md:pb-6 md:border-t border-vanilla-300">
           <OrderProgress order={order} />
         </div>
       )}

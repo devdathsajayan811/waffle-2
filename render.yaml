@@ -1,0 +1,27 @@
+# Hosting setup for Render (https://render.com/docs/blueprint-spec). See "Putting it online" in README.md.
+services:
+  - type: web
+    name: waffle-hq
+    runtime: node
+    # A paid plan is needed: free ones have no permanent disk
+    plan: 0.5c-512mb
+    # Closest to India. It can't be changed later
+    region: singapore
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    # Orders, stock and backups live here. Anything outside it is lost at every update
+    disk:
+      name: waffle-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: WAFFLE_DB_PATH
+        value: /var/data/waffle_wisk.db
+      - key: JWT_SECRET
+        generateValue: true
+      # Render asks for this one: 8 or more characters
+      - key: ADMIN_PASSWORD
+        sync: false

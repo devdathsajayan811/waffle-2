@@ -20,11 +20,18 @@ export const BLOCKED_PASSWORD_MESSAGE = 'That is a published demo password. Choo
 
 export const hasDemoPassword = (hash: string) => DEMO_PASSWORDS.some((p) => bcrypt.compareSync(p, hash));
 
+/** Signing keys that have appeared in this repository, so anyone could know them. */
+const PUBLISHED_KEYS = ['waffle-hq-development-only', 'waffle_wisk_secret_key_2026_super_secure'];
+
 function resolveJwtSecret(): string {
-  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  const configured = process.env.JWT_SECRET || '';
+  if (configured && (demoLoginsAllowed || !PUBLISHED_KEYS.includes(configured))) {
+    if (!demoLoginsAllowed && configured.length < 32) console.warn('JWT_SECRET is short. Use at least 32 random characters.');
+    return configured;
+  }
   if (demoLoginsAllowed) return 'waffle-hq-development-only';
   // A key from the source code would let anyone forge an admin session without a password
-  console.warn('JWT_SECRET is not set. Using a random key, so everyone is signed out whenever the server restarts.');
+  console.warn('JWT_SECRET is not set, or is a published one. Using a random key, so everyone is signed out whenever the server restarts.');
   return crypto.randomBytes(48).toString('hex');
 }
 export const JWT_SECRET = resolveJwtSecret();

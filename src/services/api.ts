@@ -5,6 +5,7 @@ import {
   HqBranch,
   HqMaterial,
   HqOrder,
+  OrderAmounts,
   HqStockMovement,
   HqNotification,
   Category,
@@ -52,7 +53,7 @@ export const loginPathFor = (pathname: string) => (/^\/admin(\/|$)/.test(pathnam
 
 /** status 0 means the server could not be reached at all. */
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public data: any = null) {
     super(message);
   }
 }
@@ -84,6 +85,8 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   const isLoginRequest = endpoint.startsWith('/auth/login');
 
   if (response.status === 401 && !isLoginRequest) {
+    // The password was changed on this device while this request was on its way: the new session is fine
+    if (token && getAuthToken() && getAuthToken() !== token) throw new ApiError(0, 'Please try that again.');
     removeAuthToken();
     const reason: string = (await response.json().catch(() => null))?.error || 'Your session has expired. Please sign in again.';
     const { pathname, search } = window.location;
@@ -111,7 +114,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   }
 
   if (!response.ok) {
-    throw new ApiError(response.status, data.error || `Request failed (${response.status})`);
+    throw new ApiError(response.status, data.error || `Request failed (${response.status})`, data);
   }
 
   return data as T;
@@ -126,7 +129,8 @@ export const api = {
     }),
   getCurrentUser: () => request<{ user: User; settings: BusinessSettings }>('/auth/me'),
   changePassword: (data: any) =>
-    request<{ message: string }>('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
+    request<{ message: string; token: string }>('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
+  getStreamTicket: () => request<{ ticket: string }>('/auth/stream-ticket', { method: 'POST' }),
 
   // Waffle HQ Overview & Branches
   hqGetOverview: () => request<any>('/hq/branches/overview'),
@@ -165,6 +169,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ delta, reason }),
     }),
+  /** Saves shelf counts together. Refused as a whole (409, with `conflicts`) if any `expected` figure has moved since. */
+  hqSaveCounts: (counts: Array<{ material_id: number; counted: number; expected: number; reason: string }>) =>
+    request<HqMaterial[]>('/hq/inventory/counts', { method: 'POST', body: JSON.stringify({ counts }) }),
   hqGetMovements: (params?: { type?: string; material_id?: string; search?: string }) => {
     const q = new URLSearchParams();
     if (params?.type) q.append('type', params.type);
@@ -184,7 +191,9 @@ export const api = {
     return request<HqOrder[]>(`/hq/orders?${q.toString()}`);
   },
   hqGetOrder: (id: string | number) => request<HqOrder>(`/hq/orders/${id}`),
-  hqPlaceOrder: (data: { items: Array<{ material_id: number; quantity: number }>; notes?: string; idempotency_key: string; branch_id?: number }) =>
+  hqQuote: (items: Array<{ material_id: number; quantity: number }>) =>
+    request<OrderAmounts & { items?: Array<{ material_id: number; taxable_paise: number }> }>('/hq/orders/quote', { method: 'POST', body: JSON.stringify({ items }) }),
+  hqPlaceOrder: (data: { items: Array<{ material_id: number; quantity: number }>; notes?: string; idempotency_key: string; expected_total_paise?: number; branch_id?: number }) =>
     request<HqOrder>('/hq/orders', { method: 'POST', body: JSON.stringify(data) }),
   hqUpdateOrderStatus: (id: number, status: string, notes?: string) =>
     request<HqOrder>(`/hq/orders/${id}/status`, {
@@ -201,6 +210,7 @@ export const api = {
   getSettings: () => request<BusinessSettings>('/settings'),
   updateSettings: (data: Partial<BusinessSettings>) =>
     request<BusinessSettings>('/settings', { method: 'PUT', body: JSON.stringify(data) }),
+  getBackups: () => request<{ count: number; last: string | null }>('/settings/backups'),
   getSystemStatus: () => request<SystemStatus>('/status'),
 
   // Legacy endpoints preserved for any unused pages

@@ -52,9 +52,10 @@ before(async () => {
   cart1 = (await login('WW-001', 'cart123')).body.token;
   cart2 = (await login('ww002', 'cart123')).body.token;
 });
-after(() => {
+after(async () => {
   server.close();
   server.closeAllConnections();
+  (await import('../server/db')).closeDb();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -155,6 +156,34 @@ test('stock edits are validated', async () => {
   for (const secret of ['internal_cost', 'physical_quantity', 'reserved_quantity']) assert.ok(!(secret in asBranch), secret);
 });
 
+test('shelf counts save together, and never over a change made meanwhile', async () => {
+  const [a, b] = [await stock('MAT-005'), await stock('MAT-009')];
+  const row = (m: any, counted: unknown, expected = m.physical_quantity, reason = 'Miscounted') => ({ material_id: m.id, counted, expected, reason });
+  const save = (counts: unknown, token = admin) => call(token, 'POST', '/hq/inventory/counts', { counts });
+
+  assert.equal((await save([row(a, a.physical_quantity + 1)], cart1)).status, 403);
+  assert.equal((await save([])).status, 400);
+  assert.equal((await save([row(a, a.physical_quantity + 1, a.physical_quantity, '')])).status, 400, 'reason required');
+  assert.equal((await save([row(a, -1)])).status, 400);
+  assert.equal((await save([row(a, 1), row(a, 2)])).status, 400, 'the same ingredient twice');
+
+  // A delivery of b arrives while someone is counting
+  await call(admin, 'POST', `/hq/inventory/${b.id}/add-stock`, { quantity: 3 });
+  const refused = await save([row(a, a.physical_quantity + 1), row(b, b.physical_quantity + 1)]);
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.body.conflicts.map((c: any) => [c.material_id, c.physical_quantity]), [[b.id, b.physical_quantity + 3]]);
+  assert.ok(refused.body.conflicts[0].changed_by && refused.body.conflicts[0].changed_at);
+  assert.equal((await stock(a.sku)).physical_quantity, a.physical_quantity, 'nothing is saved when one count is stale');
+
+  assert.equal((await save([row(a, a.physical_quantity + 1), row(b, b.physical_quantity + 1, b.physical_quantity + 3)])).status, 200);
+  const after = await stock(a.sku);
+  assert.equal(after.physical_quantity, a.physical_quantity + 1);
+  assert.equal((await stock(b.sku)).physical_quantity, b.physical_quantity + 1);
+  assert.ok(after.last_change_by && after.last_change_at);
+  const asBranch = (await call(cart1, 'GET', '/hq/inventory')).body[0];
+  for (const secret of ['last_change_at', 'last_change_by']) assert.ok(!(secret in asBranch), secret);
+});
+
 test('an archived material disappears for branches and can be restored', async () => {
   const m = await stock('MAT-015');
   await call(admin, 'PUT', `/hq/inventory/${m.id}`, { is_active: false });
@@ -164,14 +193,62 @@ test('an archived material disappears for branches and can be restored', async (
   assert.equal((await place(cart1, m.id, 1)).status, 201);
 });
 
+test('resetting a password signs that branch out everywhere, and changing your own keeps this device', async () => {
+  const signIn = async (password: string) => (await login('WW-003', password)).body.token;
+  const me = async (token: string) => (await call(token, 'GET', '/auth/me')).status;
+  const old = await signIn('cart123');
+  await call(admin, 'POST', '/hq/branches/3/reset-password', { new_password: 'reset-one' });
+  assert.equal(await me(old), 401);
+  assert.equal(await me(cart1), 200, 'other branches are unaffected');
+
+  const [phone, laptop] = [await signIn('reset-one'), await signIn('reset-one')];
+  const changed = await call(phone, 'POST', '/auth/change-password', {
+    currentPassword: 'reset-one', newPassword: 'my-own-one', confirmPassword: 'my-own-one',
+  });
+  assert.deepEqual([await me(phone), await me(laptop), await me(changed.body.token)], [401, 401, 200]);
+
+  // Switching a branch off and on again must not bring old sessions back
+  await call(admin, 'PUT', '/hq/branches/3', { status: 'Inactive' });
+  await call(admin, 'PUT', '/hq/branches/3', { status: 'Active' });
+  assert.equal(await me(changed.body.token), 401);
+});
+
+test('login tokens are refused in addresses; the live stream takes a ticket that works once', async () => {
+  assert.equal((await fetch(`${base}/hq/orders?token=${cart1}`)).status, 401);
+  assert.equal((await fetch(`${base}/hq/events?token=${cart1}`)).status, 401);
+  assert.equal((await call('', 'POST', '/auth/stream-ticket')).status, 401);
+
+  const { ticket } = (await call(cart2, 'POST', '/auth/stream-ticket')).body;
+  assert.equal((await fetch(`${base}/hq/orders?ticket=${ticket}`)).status, 401, 'a ticket opens nothing else');
+  const stream = await fetch(`${base}/hq/events?ticket=${ticket}`);
+  assert.equal(stream.status, 200);
+  assert.equal((await fetch(`${base}/hq/events?ticket=${ticket}`)).status, 401, 'used up');
+
+  // A password reset hangs up the stream; without that, reading to the end would never finish
+  await call(admin, 'POST', '/hq/branches/2/reset-password', { new_password: 'reset-two' });
+  assert.match(await stream.text(), /event: connected/);
+  cart2 = (await login('WW-002', 'reset-two')).body.token;
+});
+
+test('other websites get no access, pages carry security headers, and errors keep details private', async () => {
+  const res = await fetch(`${base}/health`, { headers: { origin: 'https://evil.example' } });
+  assert.equal(res.headers.get('access-control-allow-origin'), null);
+  assert.equal(res.headers.get('x-powered-by'), null);
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+  const bad = await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{bad' });
+  assert.equal(bad.status, 400);
+  assert.doesNotMatch(await bad.text(), /JSON|position/);
+});
+
 test('saving some settings leaves the others alone', async () => {
   const before = (await call(admin, 'GET', '/settings')).body;
-  const saved = (await call(admin, 'PUT', '/settings', { phone: '12345' })).body;
-  assert.deepEqual([saved.phone, saved.gstin, saved.receipt_footer], ['12345', before.gstin, before.receipt_footer]);
+  const saved = (await call(admin, 'PUT', '/settings', { phone: '022 1234 5678' })).body;
+  assert.deepEqual([saved.phone, saved.gstin, saved.receipt_footer], ['022 1234 5678', before.gstin, before.receipt_footer]);
 });
 
 test('branch IDs, usernames and emails cannot collide, and deactivation ends the session', async () => {
-  const body = { name: 'Cart 05', location: 'Beach', contact_person: 'Sana', username: 'ww005', password: 'secret1' };
+  const body = { name: 'Cart 05', location: 'Beach', contact_person: 'Sana', username: 'ww005', password: 'secret1', ownership: 'OWN' };
   assert.equal((await call(admin, 'POST', '/hq/branches', { ...body, username: 'ww-002' })).status, 409);
   const created = (await call(admin, 'POST', '/hq/branches', body)).body;
   assert.equal(created.branch_code, 'WW-005');
@@ -179,4 +256,19 @@ test('branch IDs, usernames and emails cannot collide, and deactivation ends the
   await call(admin, 'PUT', `/hq/branches/${created.id}`, { status: 'Inactive' });
   assert.equal((await call(token, 'GET', '/auth/me')).status, 401);
   assert.equal((await login('WW-005', 'secret1')).status, 403);
+});
+
+// Last, because it uses up this address's wrong-password allowance
+test('wrong passwords are limited per account, then per address', async () => {
+  assert.equal((await login('WW-004', 'cart123')).status, 200);
+  // Different names for one account share a count
+  for (let i = 0; i < 10; i++) assert.equal((await login(i % 2 ? 'WW-004' : 'ww004', 'wrong')).status, 401);
+  assert.equal((await login('WW-004', 'cart123')).status, 429, 'even the right password has to wait');
+  assert.equal((await login('admin', 'admin123')).status, 200, 'other accounts still work');
+
+  const statuses: number[] = [];
+  for (let i = 0; i < 50; i++) statuses.push((await login(`nobody-${i}`, 'wrong')).status);
+  assert.equal(statuses.at(-1), 429);
+  assert.equal((await login('admin', 'admin123')).status, 429);
+  assert.equal((await call(admin, 'GET', '/auth/me')).status, 200, 'people already signed in carry on');
 });

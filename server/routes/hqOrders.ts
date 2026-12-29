@@ -3,6 +3,7 @@ import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken } from '../middleware/auth.js';
 import { broadcastEvent } from '../events.js';
 import { HttpError, sendError, text } from '../http.js';
+import { priceOrder } from '../pricing.js';
 import {
   OrderStatus,
   canTransition,
@@ -111,9 +112,46 @@ router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response)
   return res.json(hydrateOrders([order])[0]);
 });
 
+/** Merges repeated materials. Throws if any line is unusable. */
+function readItems(items: unknown): Map<number, number> {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new HttpError(400, 'Please add at least one raw material to your basket.');
+  }
+  const merged = new Map<number, number>();
+  for (const line of items) {
+    const mId = Number(line?.material_id);
+    const qty = Number(line?.quantity);
+    if (!Number.isInteger(mId) || mId <= 0 || !Number.isFinite(qty) || qty <= 0) {
+      throw new HttpError(400, 'Every material line must have a valid positive quantity.');
+    }
+    merged.set(mId, roundQty((merged.get(mId) || 0) + qty));
+  }
+  return merged;
+}
+
+// POST what this basket would cost. Saves nothing.
+router.post('/quote', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const branch = dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [
+      req.user!.role === 'BRANCH' ? req.user!.branch_id : Number(req.body.branch_id),
+    ]);
+    if (!branch) throw new HttpError(400, 'Branch account is required');
+    const priced = priceOrder(branch, readItems(req.body.items));
+    if (!priced) return res.json({ charge_type: 'TRANSFER' });
+    return res.json({
+      charge_type: 'SALE',
+      gst_status: priced.rules.gst_status,
+      price_includes_gst: priced.rules.price_includes_gst ? 1 : 0,
+      ...priced.totals,
+      items: [...priced.lines].map(([material_id, l]) => ({ material_id, ...l })),
+    });
+  } catch (err) {
+    return sendError(res, err, 'Could not work out the total. Please try again.');
+  }
+});
+
 // POST confirm & place internal branch order (Atomic reservation + Idempotency protection)
 router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  const { items } = req.body;
   const notes = text(req.body.notes);
   const idempotencyKey = text(req.body.idempotency_key) || null;
 
@@ -123,22 +161,8 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
     return res.status(400).json({ error: 'Branch account is required to place an order' });
   }
 
-  if (!Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Please add at least one raw material to your basket.' });
-  }
-
-  // Merge duplicate material_id lines safely
-  const merged = new Map<number, number>();
-  for (const line of items) {
-    const mId = Number(line?.material_id);
-    const qty = Number(line?.quantity);
-    if (!Number.isInteger(mId) || mId <= 0 || !Number.isFinite(qty) || qty <= 0) {
-      return res.status(400).json({ error: 'Every material line must have a valid positive quantity.' });
-    }
-    merged.set(mId, roundQty((merged.get(mId) || 0) + qty));
-  }
-
   try {
+    const merged = readItems(req.body.items);
     const outcome = dbQuery.transaction(() => {
       // Idempotency protection against double-click or retry (keys belong to one branch only)
       if (idempotencyKey) {
@@ -154,13 +178,24 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
         throw new HttpError(403, 'Branch account is inactive and cannot place orders.');
       }
 
+      // Prices come from the database, never from the request. The total the person saw must still be right.
+      const priced = priceOrder(branch, merged);
+      if (priced && req.body.expected_total_paise !== priced.totals.total_paise) {
+        throw new HttpError(409, 'The price has changed. Please check the new total and order again.');
+      }
+
       const nextNum = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as maxId FROM hq_orders`)?.maxId || 0) + 1;
       const orderNumber = `WW-ORD-${String(nextNum).padStart(4, '0')}`;
 
       const orderId = dbQuery.run(
-        `INSERT INTO hq_orders (order_number, branch_id, requested_by_user_id, requested_by_name, status, notes, idempotency_key)
-         VALUES (?, ?, ?, ?, 'Order Placed', ?, ?)`,
-        [orderNumber, targetBranchId, req.user!.id, req.user!.name, notes, idempotencyKey]
+        `INSERT INTO hq_orders (order_number, branch_id, requested_by_user_id, requested_by_name, status, notes, idempotency_key,
+           charge_type, gst_status, price_includes_gst, shop_state, place_state, taxable_paise, cgst_paise, sgst_paise, igst_paise, total_paise)
+         VALUES (?, ?, ?, ?, 'Order Placed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          orderNumber, targetBranchId, req.user!.id, req.user!.name, notes, idempotencyKey,
+          priced ? 'SALE' : 'TRANSFER', priced?.rules.gst_status, priced?.rules.price_includes_gst, priced?.rules.shop_state, priced?.rules.place_state,
+          priced?.totals.taxable_paise, priced?.totals.cgst_paise, priced?.totals.sgst_paise, priced?.totals.igst_paise, priced?.totals.total_paise,
+        ]
       ).lastInsertRowid;
 
       const lowAlerts: Array<{ id: number; name: string; available: number; unit: string }> = [];
@@ -210,10 +245,15 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
           throw new HttpError(409, `${mat.name} stock changed while you were ordering. Please review your basket.`);
         }
 
+        const line = priced?.lines.get(matId);
         dbQuery.run(
-          `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [orderId, matId, mat.name, mat.image_path, qty, mat.unit]
+          `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot,
+             price_paise, gst_rate, hsn_code, taxable_paise, cgst_paise, sgst_paise, igst_paise, total_paise)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            orderId, matId, mat.name, mat.image_path, qty, mat.unit,
+            line?.price_paise, line?.gst_rate, line?.hsn_code, line?.taxable_paise, line?.cgst_paise, line?.sgst_paise, line?.igst_paise, line?.total_paise,
+          ]
         );
 
         dbQuery.run(

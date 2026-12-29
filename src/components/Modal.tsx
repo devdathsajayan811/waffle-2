@@ -1,60 +1,39 @@
 import React from 'react';
-import { createPortal } from 'react-dom';
-import { X } from 'lucide-react';
-import { useDialog } from '@/hooks/useDialog';
+import { cn } from '@/lib/utils';
+import { Overlay } from './ui/overlay';
 
 interface ModalProps {
   isOpen: boolean;
   onClose: () => void;
   title: string;
-  description?: string;
+  description?: React.ReactNode;
   children: React.ReactNode;
+  footer?: React.ReactNode;
+  phone?: 'sheet' | 'page';
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl';
 }
 
 const widthClasses = {
-  sm: 'max-w-sm',
-  md: 'max-w-md',
-  lg: 'max-w-lg',
-  xl: 'max-w-xl',
-  '2xl': 'max-w-2xl',
+  sm: 'max-w-[480px]',
+  md: 'max-w-[540px]',
+  lg: 'max-w-[600px]',
+  xl: 'max-w-[680px]',
+  '2xl': 'max-w-[760px]',
 };
 
-export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, description, children, maxWidth = 'md' }) => {
-  const ref = useDialog<HTMLDivElement>(isOpen, onClose);
-  if (!isOpen) return null;
+/** A dialog in the middle of the screen; on phones a sheet from the bottom, or a full page for long forms. */
+export const Modal: React.FC<ModalProps> = ({ isOpen, maxWidth = 'md', phone = 'sheet', ...props }) => (
+  <Overlay {...props} open={isOpen} desktop="dialog" phone={phone} width={widthClasses[maxWidth]} />
+);
 
-  // Portal to body: animated ancestors (transform) would otherwise trap position: fixed.
-  return createPortal(
-    <div className="fixed inset-0 z-[60] overflow-y-auto">
-      <div className="fixed inset-0 bg-chocolate-900/55" onClick={onClose} />
-      <div className="flex min-h-full items-end justify-center sm:items-center sm:p-4 pointer-events-none">
-        <div
-          ref={ref}
-          tabIndex={-1}
-          role="dialog"
-          aria-modal="true"
-          aria-label={title}
-          className={`pointer-events-auto relative w-full ${widthClasses[maxWidth]} rounded-t-2xl sm:rounded-2xl bg-milk-white shadow-soft-lg outline-none`}
-        >
-          <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-3">
-            <div className="min-w-0">
-              <h2 className="font-display text-xl font-bold leading-snug text-dark-chocolate">{title}</h2>
-              {description && <p className="mt-1 text-sm text-chocolate-600">{description}</p>}
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close dialog"
-              className="-mr-2 -mt-1 shrink-0 w-10 h-10 rounded-btn flex items-center justify-center text-chocolate-500 hover:bg-vanilla-200"
-            >
-              <X className="h-5 w-5" />
-            </button>
-          </div>
-          <div className="max-h-[calc(100dvh-120px)] overflow-y-auto px-6 pb-6 pt-1">{children}</div>
-        </div>
-      </div>
-    </div>,
-    document.body
-  );
-};
+/** Buttons for a dialog: side by side on larger screens, stacked with the main one on top in a phone sheet. */
+export const ModalActions: React.FC<{ children: React.ReactNode; phone?: 'sheet' | 'page' }> = ({ children, phone = 'sheet' }) => (
+  <div
+    className={cn(
+      'flex md:items-center md:justify-end gap-2 md:gap-3 max-md:[&>button]:h-14 max-md:[&>button]:text-base',
+      phone === 'sheet' ? 'flex-col-reverse md:flex-row max-md:[&>button]:w-full' : 'max-md:[&>button:last-child]:flex-1'
+    )}
+  >
+    {children}
+  </div>
+);

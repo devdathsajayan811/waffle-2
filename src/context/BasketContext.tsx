@@ -9,7 +9,7 @@ import { roundQty } from '../../shared/rules';
 export interface BasketLine extends BasketItem {
   /** Most that can be ordered right now, in whole order steps */
   max: number;
-  problem: null | 'gone' | 'out' | 'too-many' | 'bad-step';
+  problem: null | 'gone' | 'out' | 'too-many' | 'bad-step' | 'unpriced';
 }
 
 interface BasketContextType {
@@ -20,6 +20,8 @@ interface BasketContextType {
   materialsLoaded: boolean;
   materialsError: string | null;
   isConnected: boolean;
+  /** Separate businesses see prices and pay; the shop's own carts don't */
+  isCustomer: boolean;
   totalDistinctCount: number;
   /** Adds to the basket and returns how much was really added, which stock may limit. */
   addToBasket: (mat: HqMaterial, qty: number) => number;
@@ -83,7 +85,7 @@ export const BasketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [storageKey, refreshMaterials]);
 
   const { connected } = useRealtime((evt) => {
-    if (evt === 'inventory:updated' || evt === 'focus:revalidate') refreshMaterials();
+    if (evt === 'inventory:updated' || evt === 'branch:updated' || evt === 'focus:revalidate') refreshMaterials();
   }, active);
 
   const lines = useMemo<BasketLine[]>(
@@ -95,13 +97,14 @@ export const BasketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const increment = live.quantity_increment || 1;
         const ratio = it.quantity / increment;
         const problem =
-          max <= 0 ? 'out' : it.quantity > max ? 'too-many' : Math.abs(ratio - Math.round(ratio)) > 1e-6 ? 'bad-step' : null;
+          live.sale_problem ? 'unpriced' : max <= 0 ? 'out' : it.quantity > max ? 'too-many' : Math.abs(ratio - Math.round(ratio)) > 1e-6 ? 'bad-step' : null;
         return { ...it, name: live.name, unit: live.unit, image_path: live.image_path, increment, max, problem };
       }),
     [items, liveMaterials, materialsLoaded]
   );
 
   const addToBasket = (mat: HqMaterial, qty: number) => {
+    if (mat.sale_problem) return 0;
     const current = items.find((i) => i.material_id === mat.id)?.quantity || 0;
     const next = Math.min(mat.orderable_quantity, roundQty(current + qty));
     const added = roundQty(next - current);
@@ -137,6 +140,7 @@ export const BasketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         materialsLoaded,
         materialsError,
         isConnected: connected,
+        isCustomer: user?.branch_ownership === 'CUSTOMER',
         totalDistinctCount: items.length,
         addToBasket,
         updateQuantity,

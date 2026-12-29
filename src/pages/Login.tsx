@@ -1,23 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
-import { Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { api, clearSessionEnded, readSessionEnded } from '@/services/api';
-import { BrandLogo } from '@/components/BrandIllustration';
-import { DeliveryScene, NetworkScene } from '@/components/DeliveryScene';
+import { BrandIllustration, BrandLogo } from '@/components/BrandIllustration';
 import { Button } from '@/components/ui/button';
+import { PasswordField, TextField } from '@/components/ui/field';
 import { Notice } from '@/components/shared';
 import { cn } from '@/lib/utils';
 
 interface LoginContent {
-  headline: [string, string];
+  headline: string;
   intro: string;
-  scene: React.ReactNode;
+  /** What stands on the counter: two to the left of the sign, two to the right. Phones show the outer pair. */
+  counter: [string, string, string, string];
   title: string;
   idLabel: string;
   idHint: string;
   forgot: string;
-  other: { text: string; link: string; to: string };
+  other: { link: string; to: string };
   dark?: boolean;
   demo: Array<{ label: string; id: string; password: string }>;
 }
@@ -25,32 +25,33 @@ interface LoginContent {
 // Seeded accounts, for local development only: production builds leave these out entirely
 
 const BRANCH: LoginContent = {
-  headline: ['Fresh stock.', 'Happy carts.'],
-  intro: 'See what the warehouse has right now, order what your cart needs, and follow it to your door.',
-  scene: <DeliveryScene />,
+  headline: 'Fresh stock. Happy carts.',
+  intro: 'See what the warehouse has right now, and order what your cart needs.',
+  counter: ['maple-syrup', 'ice-cream', 'waffle-packaging', 'paper-cups'],
   title: 'Branch sign in',
   idLabel: 'Branch ID, username or email',
   idHint: 'Your branch ID looks like WW-001.',
   forgot: 'Management can set a new one for your branch.',
-  other: { text: 'Run the warehouse?', link: 'Management sign in', to: '/admin/login' },
+  other: { link: 'Management sign in', to: '/admin/login' },
   demo: import.meta.env.DEV
     ? ['01', '02', '03', '04'].map((n) => ({ label: `Cart ${n}`, id: `WW-0${n}`, password: 'cart123' }))
     : [],
 };
 
 const MANAGEMENT: LoginContent = {
-  headline: ['One warehouse.', 'Every cart.'],
+  headline: 'One warehouse. Every cart.',
   intro: 'Approve and dispatch orders, keep stock counts right, and look after every branch.',
-  scene: <NetworkScene />,
+  counter: ['delivery-boxes', 'sugar-jar', 'eggs', 'delivery-vehicle'],
   title: 'Management sign in',
   idLabel: 'Username or email',
   idHint: 'Use your management account, not a branch ID.',
   forgot: "It can't be reset here. Ask whoever looks after your Waffle HQ server.",
-  other: { text: 'Ordering for a cart?', link: 'Branch sign in', to: '/login' },
+  other: { link: 'Branch sign in', to: '/login' },
   dark: true,
   demo: import.meta.env.DEV ? [{ label: 'Main admin', id: 'admin', password: 'admin123' }] : [],
 };
 
+/** A cart's serving window: the form hangs from the awning as a sign, above the counter. */
 const LoginPage: React.FC<{ content: LoginContent }> = ({ content: c }) => {
   const { login, user, token, loading: checkingSession } = useAuth();
   const linkedFrom = (useLocation().state as { from?: string } | null)?.from;
@@ -59,8 +60,6 @@ const LoginPage: React.FC<{ content: LoginContent }> = ({ content: c }) => {
   const [ended] = useState(readSessionEnded);
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [capsLock, setCapsLock] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -84,99 +83,89 @@ const LoginPage: React.FC<{ content: LoginContent }> = ({ content: c }) => {
     }
   };
 
-  const checkCapsLock = (e: React.KeyboardEvent) => setCapsLock(e.getModifierState('CapsLock'));
+  const frame = c.dark ? 'border-dark-chocolate' : 'border-chocolate-600';
+  const post = cn('absolute inset-y-0 w-3.5 md:w-6', c.dark ? 'bg-dark-chocolate' : 'bg-chocolate-600');
+  const item = (name: string, className?: string) => (
+    <BrandIllustration key={name} name={name} alt="" className={cn('w-[60px] h-[60px] md:w-32 md:h-32 xl:w-40 xl:h-40 object-bottom soft-edges', className)} />
+  );
 
   return (
-    <div className="min-h-screen flex flex-col overflow-x-hidden">
-      <div aria-hidden className={cn('awning h-12 lg:h-[88px] shrink-0', c.dark && 'awning-dark')} />
+    <div className="min-h-screen flex flex-col overflow-x-hidden bg-vanilla-200 md:bg-vanilla-100">
+      <main className="relative flex-1 flex flex-col w-full max-w-[1280px] mx-auto bg-vanilla-200">
+        <span aria-hidden className={cn(post, 'left-0')} />
+        <span aria-hidden className={cn(post, 'right-0')} />
 
-      <main className="flex-1 w-full max-w-[1240px] mx-auto px-5 sm:px-8 pt-4 pb-10 lg:py-8 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_420px] gap-5 lg:gap-14 xl:gap-20 items-center content-start lg:content-center">
-        <section className="w-full max-w-xl lg:max-w-none mx-auto">
-          <div className="flex items-center gap-2">
-            <BrandLogo className="w-12 h-12 -ml-2.5 mix-blend-multiply" />
-            <p className="font-display font-bold text-lg">Waffle HQ</p>
-          </div>
-          <p className="font-display font-bold text-[34px] sm:text-5xl xl:text-[68px] leading-none tracking-tight mt-1 lg:mt-3">
-            {c.headline[0]}
-            <br />
-            {c.headline[1]}
-          </p>
-          <p className="hidden sm:block text-base lg:text-lg text-chocolate-600 leading-relaxed mt-4 max-w-[46ch]">{c.intro}</p>
-          <div className="mt-3 lg:mt-5 lg:-ml-8 max-sm:-mx-2">{c.scene}</div>
-        </section>
+        <div className="relative z-10 w-full max-w-[500px] mx-auto px-[22px] md:px-0 pt-[132px] md:pt-[178px] md:pb-10 my-auto">
+          {['left-[30%] md:left-[90px]', 'right-[30%] md:right-[90px]'].map((side) => (
+            <span key={side} aria-hidden className={cn('absolute top-0 h-[132px] md:h-[178px] w-[3px] md:w-1 bg-caramel-brown', side)}>
+              <span className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-3 h-3 md:w-[18px] md:h-[18px] rounded-full bg-waffle-yellow border-2 md:border-[3px] border-caramel-brown" />
+            </span>
+          ))}
 
-        <div className="w-full max-w-[420px] mx-auto">
-          <div className="panel shadow-soft-lg overflow-hidden">
-            <form onSubmit={submit} className="p-6 sm:p-8 space-y-5">
-              <h1 className="page-title">{c.title}</h1>
+          <div className={cn('relative rounded-3xl border-[6px] md:border-[10px] bg-milk-white shadow-soft-lg overflow-hidden', frame)}>
+            <div className={cn('waffle-grid h-14 md:h-[76px] flex items-center justify-center gap-2.5', c.dark && 'waffle-grid-dark text-vanilla-100')}>
+              <BrandLogo className="w-9 h-9 md:w-12 md:h-12 rounded-full bg-milk-white" />
+              <span className="font-display font-bold text-xl md:text-2xl">Waffle HQ</span>
+            </div>
+            <form onSubmit={submit} className="px-[18px] md:px-9 pt-4 md:pt-7 pb-2 md:pb-4 space-y-3.5 md:space-y-4">
+              <h1 className="font-display font-bold text-xl md:text-[32px] leading-tight">{c.title}</h1>
               {error ? <Notice>{error}</Notice> : ended && <Notice tone="warning">{ended.reason}</Notice>}
-              <div>
-                <label htmlFor="identifier" className="label">{c.idLabel}</label>
-                <input
-                  id="identifier"
-                  required
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  aria-describedby="identifier-hint"
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  className="field h-[52px] text-base"
-                />
-                <p id="identifier-hint" className="text-sm text-chocolate-600 mt-1.5">{c.idHint}</p>
-              </div>
-              <div>
-                <label htmlFor="password" className="label">Password</label>
-                <div className="relative">
-                  <input
-                    id="password"
-                    ref={passwordRef}
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    autoComplete="current-password"
-                    aria-describedby={capsLock ? 'caps-hint' : undefined}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    onKeyDown={checkCapsLock}
-                    onKeyUp={checkCapsLock}
-                    onBlur={() => setCapsLock(false)}
-                    className="field h-[52px] text-base pr-14"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-0 top-0 w-[52px] h-[52px] rounded-btn flex items-center justify-center text-chocolate-500 hover:text-dark-chocolate focus-visible:outline focus-visible:outline-2 focus-visible:outline-waffle-700"
-                  >
-                    {showPassword ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
-                  </button>
-                </div>
-                {capsLock && <p id="caps-hint" className="text-sm font-semibold text-waffle-800 mt-1.5">Caps Lock is on.</p>}
-              </div>
-              <Button type="submit" size="lg" variant={c.dark ? 'dark' : 'primary'} disabled={submitting} className="w-full h-[52px]">
+              <TextField
+                id="identifier"
+                label={c.idLabel}
+                hint={c.idHint}
+                required
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+              />
+              <PasswordField
+                id="password"
+                ref={passwordRef}
+                label="Password"
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <Button type="submit" size="lg" variant={c.dark ? 'dark' : 'primary'} disabled={submitting} className="w-full">
                 {submitting ? 'Signing in…' : 'Sign in'}
               </Button>
+              <div className="bg-vanilla-100 rounded-2xl px-4 py-3 text-sm">
+                <p className="font-bold">Forgot your password?</p>
+                <p className="text-chocolate-600">{c.forgot}</p>
+              </div>
+              <Link to={c.other.to} className="h-11 flex items-center justify-center rounded-full text-sm font-bold text-caramel-brown hover:bg-vanilla-200">
+                {c.other.link}
+              </Link>
             </form>
-            <div className="px-6 sm:px-8 py-4 bg-vanilla-100 border-t border-vanilla-300 text-sm">
-              <p className="font-semibold">Forgot your password?</p>
-              <p className="text-chocolate-600">{c.forgot}</p>
-            </div>
           </div>
+        </div>
 
-          <p className="text-sm text-chocolate-600 mt-5 text-center">
-            {c.other.text}{' '}
-            <Link to={c.other.to} className="font-bold text-caramel-brown underline underline-offset-2 hover:text-dark-chocolate">{c.other.link}</Link>
-          </p>
+        <div aria-hidden className="flex md:absolute md:inset-x-14 md:bottom-0 justify-between items-end px-9 md:px-0 pt-3 -mb-1 pointer-events-none">
+          <div className="flex items-end gap-2">{item(c.counter[0])}{item(c.counter[1], 'hidden xl:block')}</div>
+          <div className="flex items-end gap-2">{item(c.counter[2], 'hidden xl:block')}{item(c.counter[3])}</div>
+        </div>
+      </main>
 
+      <div aria-hidden className={cn('awning absolute top-0 inset-x-0 z-20 h-24 md:h-[126px]', c.dark && 'awning-dark')} />
+
+      <footer className="relative">
+        <div className={cn('h-4 md:h-[30px] md:rounded-[10px] w-full max-w-[1376px] mx-auto', c.dark ? 'bg-chocolate-500' : 'bg-dark-chocolate')} />
+        <div className={cn('waffle-grid w-full max-w-[1280px] mx-auto px-5 pt-5 md:pt-8 pb-7 md:pb-10 text-center', c.dark && 'waffle-grid-dark text-vanilla-100')}>
+          <p className="font-display font-bold text-xl md:text-5xl xl:text-[68px] leading-none tracking-tight">{c.headline}</p>
+          <p className="text-sm md:text-lg mt-2 md:mt-4 max-w-[34ch] md:max-w-none mx-auto">{c.intro}</p>
           {c.demo.length > 0 && (
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm text-chocolate-500">
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-x-3 text-sm">
               Demo:
               {c.demo.map((d) => (
                 <button
                   key={d.id}
                   type="button"
-                  className="py-1 underline underline-offset-2 hover:text-dark-chocolate"
+                  className="py-1 underline underline-offset-2 font-semibold"
                   onClick={() => {
                     setIdentifier(d.id);
                     setPassword(d.password);
@@ -189,7 +178,7 @@ const LoginPage: React.FC<{ content: LoginContent }> = ({ content: c }) => {
             </div>
           )}
         </div>
-      </main>
+      </footer>
     </div>
   );
 };

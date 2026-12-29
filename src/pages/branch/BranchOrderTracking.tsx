@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft } from 'lucide-react';
+import { useParams } from 'react-router-dom';
 import { api } from '@/services/api';
 import { HqOrder } from '@/types';
 import { useBasket } from '@/context/BasketContext';
@@ -9,7 +8,7 @@ import { useOrderActions } from '@/hooks/useOrderActions';
 import { OrderStatusTracker } from '@/components/ui/order-status-tracker';
 import { PackageTrackerCard } from '@/components/ui/tracker-card';
 import { Button } from '@/components/ui/button';
-import { LoadError, Notice, OrderItemList, useFeedback } from '@/components/shared';
+import { LoadError, OrderItemList, PhoneActionBar, PriceSummary, SubPageHeader, useFeedback } from '@/components/shared';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
 import { dateInText, shortBranch } from '@/lib/format';
 import { roleMayTransition } from '../../../shared/rules';
@@ -38,12 +37,15 @@ export const BranchOrderTracking: React.FC = () => {
   });
   const { busyId, cancel, confirmReceipt } = useOrderActions(setOrder);
 
-  const back = (
-    <Link to="/branch/orders" className="inline-flex items-center gap-1.5 text-sm font-semibold text-chocolate-600 hover:text-dark-chocolate">
-      <ArrowLeft className="w-4 h-4" /> My orders
-    </Link>
-  );
-  if (!order) return <div className="space-y-5">{back}{error ? <LoadError message={error} onRetry={load} /> : <SkeletonCard className="h-72" />}</div>;
+  const parent = { to: '/branch/orders', label: 'My orders' };
+  if (!order) {
+    return (
+      <div className="space-y-5">
+        <SubPageHeader title="Order" parent={parent} />
+        {error ? <LoadError message={error} onRetry={load} /> : <SkeletonCard className="h-72" />}
+      </div>
+    );
+  }
 
   const busy = busyId === order.id;
   const closed = ['Delivered', 'Cancelled', 'Rejected'].includes(order.status);
@@ -59,32 +61,36 @@ export const BranchOrderTracking: React.FC = () => {
     setDrawerOpen(true);
   };
 
+  // The one thing to do next: beside the status on larger screens, along the bottom edge on phones
+  const action = (size?: 'lg') =>
+    order.status === 'Dispatched' ? (
+      <Button size="lg" variant="dark" disabled={busy} onClick={() => confirmReceipt(order)}>Confirm it&apos;s arrived</Button>
+    ) : roleMayTransition(order.status, 'Cancelled', 'BRANCH') ? (
+      <Button size={size} variant="danger" disabled={busy} onClick={() => cancel(order)}>Cancel order</Button>
+    ) : null;
+  const phoneAction = closed ? <Button size="lg" onClick={orderAgain}>Order these again</Button> : action('lg');
+
   return (
-    <PageTransition className="space-y-5">
-      {back}
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="page-title">{order.order_number}</h1>
-          <p className="text-sm text-chocolate-600 mt-1">Placed {dateInText(order.created_at)} by {shortBranch(order.requested_by_name)}</p>
-        </div>
+    <PageTransition className="space-y-4 md:space-y-5">
+      <SubPageHeader title={order.order_number} parent={parent} description={`Placed ${dateInText(order.created_at)} by ${shortBranch(order.requested_by_name)}`}>
         {closed && <Button variant="outline" onClick={orderAgain}>Order these again</Button>}
-      </div>
+      </SubPageHeader>
 
-      {rejection && <Notice>Reason from the warehouse: {rejection}</Notice>}
+      {rejection && (
+        <div className="p-4 md:px-5 rounded-[14px] bg-strawberry-pink text-rose-950 text-sm">
+          <p className="font-bold">Reason from the warehouse</p>
+          <p className="mt-0.5">{rejection}</p>
+        </div>
+      )}
 
-      <OrderStatusTracker order={order}>
-        {order.status === 'Dispatched' && (
-          <Button size="lg" variant="dark" disabled={busy} onClick={() => confirmReceipt(order)}>Confirm it&apos;s arrived</Button>
-        )}
-        {roleMayTransition(order.status, 'Cancelled', 'BRANCH') && (
-          <Button variant="danger" disabled={busy} onClick={() => cancel(order)}>Cancel order</Button>
-        )}
-      </OrderStatusTracker>
+      <OrderStatusTracker order={order}>{action()}</OrderStatusTracker>
+      {phoneAction && <PhoneActionBar><div className="grid">{phoneAction}</div></PhoneActionBar>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-5 items-start">
-        <section className="panel p-5">
+        <section className="panel p-4 md:p-6">
           <h2 className="section-title mb-1">Items</h2>
           <OrderItemList items={order.items} />
+          <PriceSummary amounts={order} className="mt-3 pt-4 border-t border-vanilla-300" />
           {order.notes && (
             <div className="mt-3 pt-4 border-t border-vanilla-300">
               <p className="text-sm font-semibold">Your note</p>

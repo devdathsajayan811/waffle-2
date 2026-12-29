@@ -5,7 +5,7 @@ import { HqOrder } from '@/types';
 import { useRealtime } from '@/hooks/useRealtime';
 import { Button } from '@/components/ui/button';
 import { EmptyState, FilterTabs, LoadError, PageHeader } from '@/components/shared';
-import { OrderRow } from '@/components/branch/OrderRow';
+import { OrderList } from '@/components/branch/OrderRow';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
 import { OPEN_STATUSES } from '../../../shared/rules';
 
@@ -49,9 +49,9 @@ export const BranchOrders: React.FC = () => {
   const shown = (orders || []).filter(MATCH[tab]);
 
   return (
-    <PageTransition className="space-y-5">
+    <PageTransition className="space-y-4 md:space-y-5">
       <PageHeader title="My orders">
-        <Button onClick={() => navigate('/branch/order-materials')}>Order materials</Button>
+        <Button className="max-md:hidden" onClick={() => navigate('/branch/order-materials')}>Order materials</Button>
       </PageHeader>
       <FilterTabs
         label="Filter orders"
@@ -63,9 +63,7 @@ export const BranchOrders: React.FC = () => {
       {!orders ? (
         !error && <SkeletonCard className="h-64" />
       ) : (
-        <div className="panel overflow-hidden divide-y divide-vanilla-300">
-          {shown.length === 0 ? <EmptyState title="No orders here" /> : shown.map((o) => <OrderRow key={o.id} order={o} />)}
-        </div>
+        shown.length === 0 ? <div className="panel"><EmptyState title="No orders here" /></div> : <OrderList orders={shown} />
       )}
     </PageTransition>
   );

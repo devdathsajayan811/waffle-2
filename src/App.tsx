@@ -13,6 +13,11 @@ import { AdminInventory } from './pages/admin/AdminInventory';
 import { AdminOrders } from './pages/admin/AdminOrders';
 import { AdminBranches } from './pages/admin/AdminBranches';
 import { AdminBranchDetail } from './pages/admin/AdminBranchDetail';
+import { AdminMore } from './pages/admin/AdminMore';
+import { CountStock } from './pages/admin/CountStock';
+import { RegisterCart } from './pages/admin/RegisterCart';
+import { Notifications } from './pages/Notifications';
+import { BrandIllustration } from './components/BrandIllustration';
 import { AdminStockHistory } from './pages/admin/AdminStockHistory';
 import { AdminSettings } from './pages/admin/AdminSettings';
 
@@ -41,10 +46,16 @@ const RequireAuth: React.FC<{ children: React.ReactNode; role?: 'ADMIN' | 'BRANC
 
   if (token && !user && connectionError) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-4 p-6 text-center">
-        <p className="font-display font-bold text-xl">Can&apos;t reach the warehouse</p>
-        <p className="text-sm text-chocolate-600 max-w-sm">{connectionError} You are still signed in.</p>
-        <Button onClick={refreshUser}>Try again</Button>
+      <div className="min-h-screen flex flex-col overflow-x-hidden">
+        <div aria-hidden className="awning h-20 md:h-[88px] shrink-0" />
+        <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 pb-24 text-center">
+          <span className="w-44 h-44 rounded-full bg-vanilla-200 flex items-center justify-center overflow-hidden">
+            <BrandIllustration name="/assets/delivery-truck.webp" alt="" className="w-32 mix-blend-multiply" />
+          </span>
+          <h1 className="font-display font-bold text-2xl md:text-[32px] mt-2">Can&apos;t reach the warehouse</h1>
+          <p className="text-sm text-chocolate-600 max-w-sm">Check your connection and try again. You are still signed in.</p>
+          <Button className="mt-2" onClick={refreshUser}>Try again</Button>
+        </div>
       </div>
     );
   }
@@ -83,10 +94,14 @@ const AdminShell: React.FC = () => {
         <Route path="overview" element={<AdminOverview />} />
         <Route path="inventory" element={<AdminInventory />} />
         <Route path="orders" element={<AdminOrders />} />
+        <Route path="inventory/count" element={<CountStock />} />
         <Route path="branches" element={<AdminBranches />} />
+        <Route path="branches/new" element={<RegisterCart />} />
         <Route path="branches/:id" element={<AdminBranchDetail />} />
         <Route path="history" element={<AdminStockHistory />} />
         <Route path="settings" element={<AdminSettings />} />
+        <Route path="notifications" element={<Notifications home="/admin/overview" homeLabel="Overview" />} />
+        <Route path="more" element={<AdminMore />} />
         <Route path="*" element={<Navigate to="/admin/overview" replace />} />
       </Routes>
     </AdminLayout>
@@ -102,6 +117,7 @@ const BranchShell: React.FC = () => {
         <Route path="orders" element={<BranchOrders />} />
         <Route path="orders/:id" element={<BranchOrderTracking />} />
         <Route path="profile" element={<BranchProfile />} />
+        <Route path="notifications" element={<Notifications home="/branch/home" homeLabel="Home" />} />
         <Route path="*" element={<Navigate to="/branch/home" replace />} />
       </Routes>
     </BranchLayout>

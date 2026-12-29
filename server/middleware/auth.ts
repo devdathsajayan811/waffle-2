@@ -1,8 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import { dbQuery } from '../db.js';
-import { JWT_SECRET } from '../security.js';
-
+import { readToken } from '../session.js';
 
 export type AppRole = 'ADMIN' | 'BRANCH';
 export type CanonicalRole = 'ADMIN' | 'BRANCH';
@@ -21,6 +19,8 @@ export interface AuthUser {
   branch_id?: number | null;
   branch_code?: string | null;
   branch_name?: string | null;
+  /** CUSTOMER branches buy; OWN ones are the shop's carts and are never charged */
+  branch_ownership?: 'OWN' | 'CUSTOMER' | null;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -29,20 +29,18 @@ export interface AuthenticatedRequest extends Request {
 
 export function authenticateToken(req: AuthenticatedRequest, res: Response, next: NextFunction): any {
   const authHeader = req.headers['authorization'];
-  const headerToken = authHeader && authHeader.split(' ')[1];
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
-  const token = headerToken || queryToken;
+  const token = authHeader && authHeader.split(' ')[1];
 
   if (!token) {
     return res.status(401).json({ error: 'Access token required' });
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as AuthUser;
+    const decoded = readToken(token);
     // Verify active user & active branch in DB on every request
     const dbUser = dbQuery.get(
-      `SELECT u.id, u.name, u.email, u.username, u.role, u.status, u.branch_id,
-              b.branch_code, b.name as branch_name, b.status as branch_status
+      `SELECT u.id, u.name, u.email, u.username, u.role, u.status, u.branch_id, u.token_version,
+              b.branch_code, b.name as branch_name, b.status as branch_status, b.ownership as branch_ownership
        FROM users u
        LEFT JOIN hq_branches b ON u.branch_id = b.id
        WHERE u.id = ?`,
@@ -51,6 +49,10 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
 
     if (!dbUser || dbUser.status !== 'ACTIVE') {
       return res.status(401).json({ error: 'Account is inactive or unavailable' });
+    }
+
+    if ((decoded.v ?? 0) !== Number(dbUser.token_version)) {
+      return res.status(401).json({ error: 'The password for this account was changed. Please sign in again.' });
     }
 
     const canonicalRole = normalizeRole(dbUser.role);
@@ -67,6 +69,7 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
       branch_id: dbUser.branch_id || null,
       branch_code: dbUser.branch_code || null,
       branch_name: dbUser.branch_name || null,
+      branch_ownership: dbUser.branch_ownership || null,
     };
     return next();
   } catch {

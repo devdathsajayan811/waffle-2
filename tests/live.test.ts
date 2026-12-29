@@ -14,7 +14,7 @@ let server: ChildProcess | undefined;
 
 async function start(env: Record<string, string> = {}, args: string[] = []) {
   await stop();
-  const clean: NodeJS.ProcessEnv = { ...process.env, PORT: String(PORT), WAFFLE_DB_PATH: path.join(dir, 'live.db') };
+  const clean: NodeJS.ProcessEnv = { ...process.env, PORT: String(PORT), WAFFLE_DB_PATH: path.join(dir, 'live.db'), TRUST_PROXY: '', ALLOWED_ORIGINS: '' };
   // An empty value also stops a developer's own .env from filling these in
   for (const k of ['NODE_ENV', 'VERCEL', 'NOW_BUILDER', 'JWT_SECRET', 'ADMIN_PASSWORD']) clean[k] = '';
   server = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts', ...args], { env: { ...clean, ...env }, stdio: 'ignore' });
@@ -93,4 +93,14 @@ test("ADMIN_PASSWORD never overwrites the admin's own password", async () => {
   await start({ ADMIN_PASSWORD: 'first-real-password' });
   assert.equal((await login('admin', 'first-real-password')).status, 401);
   assert.equal((await login('admin', 'my-own-password')).status, 200);
+});
+
+test('a new live site starts with an admin and no sample data', async () => {
+  await start({ WAFFLE_DB_PATH: path.join(dir, 'fresh', 'shop.db'), ADMIN_PASSWORD: 'first-real-password' });
+  const { status, body } = await login('admin', 'first-real-password');
+  assert.equal(status, 200);
+  for (const url of ['/hq/branches', '/hq/inventory', '/hq/orders']) assert.deepEqual((await call(body.token, 'GET', url)).body, [], url);
+  assert.deepEqual([body.settings.gstin, body.settings.phone, body.settings.address], ['', '', '']);
+  const branch = { name: 'Cart A', location: 'Beach', contact_person: 'Sana', username: 'carta', password: 'a-real-one', ownership: 'OWN' };
+  assert.equal((await call(body.token, 'POST', '/hq/branches', branch)).status, 201);
 });
