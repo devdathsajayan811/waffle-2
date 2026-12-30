@@ -10,10 +10,7 @@ export default defineConfig({
     },
   },
   server: {
-    port: 7000,
-    strictPort: true,
-    host: true,
-    allowedHosts: true,
+    port: 5173,
     proxy: {
       '/api': {
         target: 'http://localhost:5000',

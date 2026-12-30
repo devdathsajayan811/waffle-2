@@ -1,115 +1,216 @@
 import React, { useEffect, useState } from 'react';
-import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Plus, MapPin, Phone, User } from 'lucide-react';
 import { api } from '@/services/api';
 import { HqBranch } from '@/types';
 import { useRealtime } from '@/hooks/useRealtime';
 import { BrandIllustration } from '@/components/BrandIllustration';
-import { Icon } from '@/components/Icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { EmptyState, FilterTabs, LoadError, PageHeader, SearchInput } from '@/components/shared';
+import { Modal } from '@/components/Modal';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
-import { formatDateTime, shortBranch } from '@/lib/format';
-
-type Tab = 'all' | 'Active' | 'Inactive';
-
-const BranchCard: React.FC<{ branch: HqBranch }> = ({ branch: b }) => {
-  const navigate = useNavigate();
-  const name = shortBranch(b.name);
-  const [day, time] = b.last_order_date ? formatDateTime(b.last_order_date).split(', ') : ['', ''];
-  const last = !b.last_order_date ? ['None', 'Last order'] : day === 'Today' ? [time, 'Last today'] : [day, 'Last order'];
-  const code = `${b.branch_code}, ${b.ownership === 'CUSTOMER' ? 'separate business' : 'my own cart'}`;
-  return (
-    <li className="panel p-3.5 md:p-5 flex flex-col gap-3 md:gap-4">
-      <div className="flex items-start gap-3 md:gap-4">
-        <BrandIllustration name="food-cart" alt="" className="w-[60px] h-[60px] md:w-20 md:h-20 picture shrink-0" />
-        <div className="flex-1 min-w-0">
-          <h2 className="font-display font-bold text-lg md:text-xl leading-tight">{name}</h2>
-          <p className="text-xs md:text-sm text-chocolate-600 mt-0.5">{code}</p>
-          <p className="md:hidden text-xs text-chocolate-600">{b.location}</p>
-        </div>
-        <Badge tone={b.status === 'Active' ? 'green' : 'red'}>{b.status}</Badge>
-      </div>
-      <dl className="hidden md:grid grid-cols-2 gap-4 text-sm">
-        <div><dt className="text-xs text-chocolate-600">Location</dt><dd className="font-semibold mt-0.5">{b.location}</dd></div>
-        <div><dt className="text-xs text-chocolate-600">Contact</dt><dd className="font-semibold mt-0.5">{b.contact_person}{b.phone && <span className="block font-normal text-chocolate-600">{b.phone}</span>}</dd></div>
-      </dl>
-      <div className="inset px-3 md:px-4 py-2.5 flex items-center gap-3">
-        <dl className="flex-1 grid grid-cols-3 gap-2 tabular-nums">
-          {([[b.pending_orders || 0, 'Open orders'], [b.total_orders || 0, 'All orders'], last] as Array<[React.ReactNode, string]>).map(([value, label]) => (
-            <div key={label} className="flex flex-col-reverse">
-              <dt className="text-xs text-chocolate-600">{label}</dt>
-              <dd className="text-sm font-bold whitespace-nowrap">{value}</dd>
-            </div>
-          ))}
-        </dl>
-        <Button size="sm" variant="outline" className="max-md:hidden" aria-label={`Open ${name}`} onClick={() => navigate(`/admin/branches/${b.id}`)}>Open</Button>
-      </div>
-      <div className="md:hidden flex items-center justify-between gap-3">
-        <p className="text-sm font-semibold">{b.contact_person}{b.phone && <span className="block text-xs font-normal text-chocolate-600">{b.phone}</span>}</p>
-        <Button size="sm" variant="outline" aria-label={`Open ${name}`} onClick={() => navigate(`/admin/branches/${b.id}`)}>Open</Button>
-      </div>
-    </li>
-  );
-};
 
 export const AdminBranches: React.FC = () => {
   const navigate = useNavigate();
-  const [params] = useSearchParams();
-  const [branches, setBranches] = useState<HqBranch[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>('all');
-  const [search, setSearch] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [branches, setBranches] = useState<HqBranch[]>([]);
+  const [loading, setLoading] = useState(true);
 
-  const load = async () => {
+  const [createOpen, setCreateOpen] = useState(searchParams.get('action') === 'new');
+  const [bName, setBName] = useState('');
+  const [bCode, setBCode] = useState('');
+  const [bLocation, setBLocation] = useState('');
+  const [bContact, setBContact] = useState('');
+  const [bPhone, setBPhone] = useState('');
+  const [bUsername, setBUsername] = useState('');
+  const [bEmail, setBEmail] = useState('');
+  const [bPassword, setBPassword] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [formErr, setFormErr] = useState<string | null>(null);
+
+  const loadBranches = async () => {
     try {
-      setBranches(await api.hqGetBranches());
-      setError(null);
-    } catch (err: any) {
-      setError(err.message);
+      const data = await api.hqGetBranches();
+      setBranches(data);
+      if (searchParams.get('action') === 'new') {
+        setCreateOpen(true);
+        setSearchParams({});
+      }
+    } finally {
+      setLoading(false);
     }
   };
+
   useEffect(() => {
-    load();
+    loadBranches();
   }, []);
+
   useRealtime((evt) => {
-    if (['branch:updated', 'order:updated', 'focus:revalidate'].includes(evt)) load();
+    if (['branch:updated', 'order:updated', 'focus:revalidate'].includes(evt)) loadBranches();
   });
 
-  if (params.get('action') === 'new') return <Navigate to="/admin/branches/new" replace />;
-
-  const q = search.trim().toLowerCase();
-  const inTab = (t: Tab) => (branches || []).filter((b) => t === 'all' || b.status === t);
-  const shown = inTab(tab).filter((b) => !q || `${b.name} ${b.branch_code} ${b.location} ${b.contact_person} ${b.phone || ''}`.toLowerCase().includes(q));
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormErr(null);
+    setSaving(true);
+    try {
+      await api.hqCreateBranch({
+        name: bName,
+        branch_code: bCode,
+        location: bLocation,
+        contact_person: bContact,
+        phone: bPhone,
+        username: bUsername,
+        email: bEmail,
+        password: bPassword,
+      });
+      setCreateOpen(false);
+      setBName('');
+      setBCode('');
+      setBLocation('');
+      setBContact('');
+      setBPhone('');
+      setBUsername('');
+      setBEmail('');
+      setBPassword('');
+      loadBranches();
+    } catch (err: any) {
+      setFormErr(err.message || 'Failed to create branch');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
-    <PageTransition className="space-y-4 md:space-y-5">
-      <PageHeader title="Branches" description="Each cart has its own sign-in and sees only its own orders.">
-        <Button onClick={() => navigate('/admin/branches/new')}><Icon name="plus" className="max-md:hidden" /> New branch</Button>
-      </PageHeader>
-      <div className="flex flex-col lg:flex-row lg:items-center gap-3.5 lg:gap-6">
-        <SearchInput value={search} onChange={setSearch} placeholder="Name, ID or contact" className="lg:w-72 lg:order-last" />
-        <FilterTabs
-          className="lg:flex-1"
-          label="Filter branches"
-          value={tab}
-          onChange={setTab}
-          options={[
-            { value: 'all', label: 'All', count: inTab('all').length },
-            { value: 'Active', label: 'Active', count: inTab('Active').length },
-            { value: 'Inactive', label: 'Inactive', count: inTab('Inactive').length },
-          ]}
-        />
+    <PageTransition className="space-y-5 max-w-7xl mx-auto">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="font-display font-bold text-2xl text-dark-chocolate">Branches &amp; Carts</h2>
+          <p className="text-xs text-chocolate-500 mt-0.5">
+            Provision branch accounts with unique IDs, login credentials, and order tracking.
+          </p>
+        </div>
+        <Button onClick={() => setCreateOpen(true)}>
+          <Plus className="w-4 h-4" />
+          <span>Create Branch</span>
+        </Button>
       </div>
 
-      {error && <LoadError message={error} onRetry={load} />}
-      {!branches ? (
-        !error && <SkeletonCard className="h-64" />
-      ) : shown.length === 0 ? (
-        <div className="panel"><EmptyState title={q ? 'No branches match' : tab === 'Inactive' ? 'No inactive branches' : 'No branches yet'} /></div>
+      {loading ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <SkeletonCard className="h-56" />
+          <SkeletonCard className="h-56" />
+          <SkeletonCard className="h-56" />
+        </div>
       ) : (
-        <ul className="grid grid-cols-1 lg:grid-cols-2 gap-3 md:gap-4">{shown.map((b) => <BranchCard key={b.id} branch={b} />)}</ul>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+          {branches.map((b) => (
+            <div
+              key={b.id}
+              onClick={() => navigate(`/admin/branches/${b.id}`)}
+              className="cursor-pointer bg-milk-white rounded-[22px] border border-vanilla-300/80 p-5 shadow-soft hover:shadow-elevate transition-all flex flex-col justify-between space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div className="w-16 h-16 rounded-2xl bg-vanilla-100 border border-vanilla-200 p-1.5 shrink-0 overflow-hidden">
+                    <BrandIllustration name="food-cart" alt={b.name} className="w-full h-full rounded-xl" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[11px] font-extrabold text-caramel-brown">{b.branch_code}</span>
+                    <h3 className="font-display font-bold text-base text-dark-chocolate truncate">{b.name}</h3>
+                    <p className="text-xs text-chocolate-500 flex items-center truncate mt-0.5">
+                      <MapPin className="w-3 h-3 mr-1 shrink-0" />
+                      {b.location}
+                    </p>
+                  </div>
+                </div>
+                <Badge tone={b.status === 'Active' ? 'green' : 'red'}>{b.status}</Badge>
+              </div>
+
+              <div className="text-xs text-chocolate-600 space-y-1">
+                <p className="flex items-center">
+                  <User className="w-3.5 h-3.5 mr-1.5 text-chocolate-400" />
+                  {b.contact_person} <span className="text-chocolate-400 ml-1">(@{b.login_username})</span>
+                </p>
+                {b.phone && (
+                  <p className="flex items-center">
+                    <Phone className="w-3.5 h-3.5 mr-1.5 text-chocolate-400" />
+                    {b.phone}
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 text-xs bg-vanilla-100/70 rounded-xl p-3">
+                <div>
+                  <span className="text-[10px] text-chocolate-400 block">Total orders</span>
+                  <span className="font-extrabold text-dark-chocolate tabular-nums">{b.total_orders || 0}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-chocolate-400 block">Pending</span>
+                  <span className="font-extrabold text-caramel-brown tabular-nums">{b.pending_orders || 0}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-chocolate-400 block">Last active</span>
+                  <span className="font-bold text-chocolate-700 truncate block">
+                    {b.last_order_date ? new Date(b.last_order_date).toLocaleDateString() : '—'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
       )}
+
+      <Modal isOpen={createOpen} onClose={() => setCreateOpen(false)} title="Create Branch Account" maxWidth="lg">
+        <form onSubmit={handleCreate} className="space-y-4">
+          {formErr && (
+            <div className="p-3 rounded-xl bg-strawberry-pink/70 text-rose-950 text-xs font-semibold">{formErr}</div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Branch Name *</label>
+              <input type="text" required value={bName} onChange={(e) => setBName(e.target.value)} placeholder="Waffle & Whisk — Cart 05" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Unique Branch ID (Auto if blank)</label>
+              <input type="text" value={bCode} onChange={(e) => setBCode(e.target.value)} placeholder="WW-005" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-chocolate-700 mb-1">Location *</label>
+            <input type="text" required value={bLocation} onChange={(e) => setBLocation(e.target.value)} placeholder="Beachfront Walk, Bay 2" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Contact Person *</label>
+              <input type="text" required value={bContact} onChange={(e) => setBContact(e.target.value)} placeholder="Sana Khan" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Phone Number</label>
+              <input type="text" value={bPhone} onChange={(e) => setBPhone(e.target.value)} placeholder="+91 98765 00105" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Login Username *</label>
+              <input type="text" required value={bUsername} onChange={(e) => setBUsername(e.target.value)} placeholder="ww005" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Login Email</label>
+              <input type="email" value={bEmail} onChange={(e) => setBEmail(e.target.value)} placeholder="cart05@waffleandwhisk.com" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-chocolate-700 mb-1">Initial Password *</label>
+              <input type="password" required value={bPassword} onChange={(e) => setBPassword(e.target.value)} placeholder="Min 6 characters" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+            </div>
+          </div>
+
+          <div className="pt-3 flex justify-end space-x-2 border-t border-vanilla-200">
+            <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button>
+            <Button type="submit" disabled={saving}>{saving ? 'Creating...' : 'Create Branch'}</Button>
+          </div>
+        </form>
+      </Modal>
     </PageTransition>
   );
 };

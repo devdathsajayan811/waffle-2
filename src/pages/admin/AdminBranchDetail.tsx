@@ -1,271 +1,206 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, Key, MapPin, Phone, Power, User } from 'lucide-react';
 import { api } from '@/services/api';
-import { HqBranch, HqOrder } from '@/types';
-import { useRealtime } from '@/hooks/useRealtime';
 import { BrandIllustration } from '@/components/BrandIllustration';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { EMPTY_OWNER, OwnerFields, ownerFormOf } from '@/components/admin/OwnerFields';
-import { Icon } from '@/components/Icon';
-import { PasswordField, TextField } from '@/components/ui/field';
-import { Modal, ModalActions } from '@/components/Modal';
-import { DetailRows, EmptyState, FilterTabs, LoadError, Notice, StatusBadge, SubPageHeader, summarizeItems, useFeedback } from '@/components/shared';
+import { Modal } from '@/components/Modal';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
-import { dateInText, formatDateTime, formatQty, shortBranch } from '@/lib/format';
-import { STATES } from '../../../shared/gst';
-import { OPEN_STATUSES } from '../../../shared/rules';
-
-type Tab = 'open' | 'completed' | 'cancelled';
-interface Detail {
-  branch: HqBranch;
-  orders: HqOrder[];
-  ingredientTotals: Array<{ material_name: string; unit: string; image_path: string; total_quantity: number }>;
-}
 
 export const AdminBranchDetail: React.FC = () => {
   const { id } = useParams();
-  const { toast, confirm } = useFeedback();
-  const [detail, setDetail] = useState<Detail | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>('open');
-  const [dialog, setDialog] = useState<'edit' | 'password' | null>(null);
-  const [form, setForm] = useState({ name: '', location: '', contact_person: '', phone: '', ...EMPTY_OWNER });
-  const [password, setPassword] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [formErr, setFormErr] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const [detail, setDetail] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [orderTab, setOrderTab] = useState<'active' | 'completed' | 'cancelled'>('active');
 
-  const load = async () => {
+  const [resetOpen, setResetOpen] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [resetSaving, setResetSaving] = useState(false);
+
+  const loadDetail = async () => {
+    if (!id) return;
     try {
       setDetail(await api.hqGetBranch(Number(id)));
-      setError(null);
-    } catch (err: any) {
-      setError(err.message);
-    }
-  };
-  useEffect(() => {
-    setDetail(null);
-    load();
-  }, [id]);
-  useRealtime((evt) => {
-    if (['branch:updated', 'order:updated', 'focus:revalidate'].includes(evt)) load();
-  });
-
-  const back = (
-    <Link to="/admin/branches" className="hidden md:inline-flex items-center gap-2 text-sm font-semibold text-chocolate-700 hover:text-dark-chocolate">
-      <Icon name="arrow-left" className="w-4 h-4" /> Branches
-    </Link>
-  );
-  const phoneHeader = (title: string) => (
-    <div className="md:hidden"><SubPageHeader title={title} parent={{ to: '/admin/branches', label: 'Branches' }} /></div>
-  );
-  if (!detail) return <div className="space-y-5">{back}{phoneHeader('Branch')}{error ? <LoadError message={error} onRetry={load} /> : <SkeletonCard className="h-64" />}</div>;
-
-  const { branch, orders, ingredientTotals } = detail;
-  const name = shortBranch(branch.name);
-  const customer = branch.ownership === 'CUSTOMER';
-  const groups: Record<Tab, HqOrder[]> = {
-    open: orders.filter((o) => OPEN_STATUSES.includes(o.status)),
-    completed: orders.filter((o) => o.status === 'Delivered'),
-    cancelled: orders.filter((o) => o.status === 'Cancelled' || o.status === 'Rejected'),
-  };
-
-  const openDialog = (which: 'edit' | 'password') => {
-    setFormErr(null);
-    setPassword('');
-    setForm({ name: branch.name, location: branch.location, contact_person: branch.contact_person, phone: branch.phone || '', ...ownerFormOf(branch) });
-    setDialog(which);
-  };
-
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setFormErr(null);
-    try {
-      if (dialog === 'edit') await api.hqUpdateBranch(branch.id, form);
-      else await api.hqResetBranchPassword(branch.id, password);
-      toast(dialog === 'edit' ? 'Branch details saved.' : `New password set for ${name}. Remember to share it with them.`);
-      setDialog(null);
-      load();
-    } catch (err: any) {
-      setFormErr(err.message);
     } finally {
-      setSaving(false);
+      setLoading(false);
     }
   };
 
-  const toggleActive = async () => {
-    const deactivating = branch.status === 'Active';
-    if (deactivating) {
-      const open = groups.open.length;
-      const ok = await confirm({
-        title: `Deactivate ${name}?`,
-        message: `They'll be signed out and can't order until you activate them again.${open ? ` Their ${open} open ${open === 1 ? 'order stays' : 'orders stay'} active, so reject anything you don't want to send.` : ''}`,
-        confirmLabel: 'Deactivate',
-        danger: true,
-      });
-      if (ok === null) return;
-    }
+  useEffect(() => {
+    loadDetail();
+  }, [id]);
+
+  const handleToggleActive = async () => {
+    if (!detail) return;
+    const next = detail.branch.status === 'Active' ? 'Inactive' : 'Active';
+    await api.hqUpdateBranch(detail.branch.id, { status: next });
+    loadDetail();
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setResetSaving(true);
     try {
-      await api.hqUpdateBranch(branch.id, { status: deactivating ? 'Inactive' : 'Active' });
-      toast(`${name} is ${deactivating ? 'deactivated' : 'active again'}.`);
-      load();
+      await api.hqResetBranchPassword(detail.branch.id, newPassword);
+      setResetOpen(false);
+      setNewPassword('');
+      alert('Branch password updated successfully.');
     } catch (err: any) {
-      toast(err.message, 'error');
+      alert(err.message || 'Failed to reset password');
+    } finally {
+      setResetSaving(false);
     }
   };
 
-  const input = (key: 'name' | 'location' | 'contact_person' | 'phone', label: string, required = true) => (
-    <TextField label={label} required={required} value={form[key]} onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))} />
-  );
+  if (loading && !detail) return <SkeletonCard className="h-64 max-w-6xl mx-auto" />;
+  if (!detail) return null;
+
+  const { branch, orders, unitSummaries, ingredientTotals } = detail;
+  const activeOrders = orders.filter((o: any) => ['Order Placed', 'Approved', 'Preparing', 'Dispatched'].includes(o.status));
+  const completedOrders = orders.filter((o: any) => o.status === 'Delivered');
+  const cancelledOrders = orders.filter((o: any) => ['Cancelled', 'Rejected'].includes(o.status));
+  const visibleOrders = orderTab === 'active' ? activeOrders : orderTab === 'completed' ? completedOrders : cancelledOrders;
 
   return (
-    <PageTransition className="space-y-4 md:space-y-6">
-      {back}
-      {phoneHeader(name)}
-      <section className="md:hidden panel p-4">
-        <div className="flex items-start gap-3.5 mb-2">
-          <BrandIllustration name="food-cart" alt="" className="w-16 h-16 picture shrink-0" />
-          <div className="flex-1 min-w-0">
-            <p className="font-bold">{branch.branch_code}</p>
-            <p className="text-sm text-chocolate-600">{branch.location}</p>
-          </div>
-          <Badge tone={branch.status === 'Active' ? 'green' : 'red'}>{branch.status}</Badge>
-        </div>
-        <DetailRows
-          rows={([
-            ['Contact', branch.contact_person],
-            ['Phone', branch.phone && <a href={`tel:${branch.phone.replace(/\s/g, '')}`} className="text-caramel-brown inline-block py-3 -my-3">{branch.phone}</a>],
-            ['Signs in as', branch.login_username || branch.branch_code],
-            ['Last sign-in', branch.last_login ? formatDateTime(branch.last_login) : 'Not signed in yet'],
-            ['Owner', customer ? 'Separate business' : 'My own cart, not charged'],
-            ['Bills to', customer && [branch.legal_name, STATES[branch.state_code]].filter(Boolean).join(', ')],
-            ['GSTIN', customer && branch.gstin],
-            ['WhatsApp', customer && branch.whatsapp],
-          ] as Array<[string, React.ReactNode]>).filter(([, v]) => v)}
-        />
-      </section>
-      <div className="md:hidden grid grid-cols-2 gap-2.5">
-        <Button variant="outline" onClick={() => openDialog('edit')}>Edit details</Button>
-        <Button variant="outline" onClick={() => openDialog('password')}>Reset password</Button>
-      </div>
+    <PageTransition className="space-y-6 max-w-6xl mx-auto">
+      <button onClick={() => navigate('/admin/branches')} className="text-xs font-bold text-chocolate-600 hover:text-dark-chocolate flex items-center space-x-1">
+        <ArrowLeft className="w-3.5 h-3.5" />
+        <span>Back to Branches</span>
+      </button>
 
-      <header className="hidden md:flex items-center gap-6">
-        <BrandIllustration name="food-cart" alt="" className="w-[120px] h-[120px] rounded-[20px]" />
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-3">
-            <h1 className="page-title">{name}</h1>
-            <Badge tone={branch.status === 'Active' ? 'green' : 'red'}>{branch.status}</Badge>
+      {/* Branch Header */}
+      <section className="bg-milk-white rounded-[22px] border border-vanilla-300/80 p-6 shadow-soft flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex items-center space-x-4">
+          <div className="w-20 h-20 rounded-2xl bg-vanilla-100 border border-vanilla-200 p-1.5 shrink-0 overflow-hidden">
+            <BrandIllustration name="food-cart" alt={branch.name} className="w-full h-full rounded-xl" />
           </div>
-          <p className="text-sm text-chocolate-600 mt-1">{branch.branch_code}, {branch.location}</p>
-          <p className="text-sm text-chocolate-600">
-            {branch.contact_person}{branch.phone && `, ${branch.phone}`}. Signs in as {branch.login_username || branch.branch_code}
-            {branch.last_login ? `, last ${dateInText(branch.last_login)}` : ', not signed in yet'}.
-          </p>
-          <p className="text-sm text-chocolate-600">
-            {customer
-              ? ['Separate business', branch.legal_name, STATES[branch.state_code], branch.gstin && `GSTIN ${branch.gstin}`, `WhatsApp ${branch.whatsapp}`].filter(Boolean).join(', ')
-              : 'My own cart, not charged'}
-          </p>
+          <div className="space-y-1">
+            <div className="flex items-center space-x-2">
+              <span className="px-2.5 py-0.5 rounded-full bg-waffle-100 text-caramel-brown text-[11px] font-extrabold">{branch.branch_code}</span>
+              <Badge tone={branch.status === 'Active' ? 'green' : 'red'}>{branch.status}</Badge>
+            </div>
+            <h2 className="font-display font-bold text-2xl text-dark-chocolate">{branch.name}</h2>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-chocolate-500">
+              <span className="flex items-center"><MapPin className="w-3.5 h-3.5 mr-1" />{branch.location}</span>
+              <span className="flex items-center"><User className="w-3.5 h-3.5 mr-1" />{branch.contact_person} (@{branch.login_username})</span>
+              {branch.phone && <span className="flex items-center"><Phone className="w-3.5 h-3.5 mr-1" />{branch.phone}</span>}
+            </div>
+          </div>
         </div>
-        <div className="flex flex-wrap justify-end gap-3">
-          <Button variant="outline" onClick={() => openDialog('edit')}>Edit details</Button>
-          <Button variant="outline" onClick={() => openDialog('password')}>Reset password</Button>
-          <Button variant={branch.status === 'Active' ? 'danger' : 'success'} onClick={toggleActive}>
-            {branch.status === 'Active' ? 'Deactivate' : 'Activate'}
+
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={() => setResetOpen(true)}>
+            <Key className="w-3.5 h-3.5" />
+            <span>Reset Access</span>
+          </Button>
+          <Button variant={branch.status === 'Active' ? 'danger' : 'success'} onClick={handleToggleActive}>
+            <Power className="w-3.5 h-3.5" />
+            <span>{branch.status === 'Active' ? 'Deactivate' : 'Activate'}</span>
           </Button>
         </div>
-      </header>
+      </section>
 
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_372px] gap-5 md:gap-6 items-start">
-        <section className="space-y-3.5 min-w-0">
-          <FilterTabs
-            label="Filter orders"
-            value={tab}
-            onChange={setTab}
-            options={[
-              { value: 'open', label: 'Open', count: groups.open.length },
-              { value: 'completed', label: 'Completed', count: groups.completed.length },
-              { value: 'cancelled', label: 'Cancelled', count: groups.cancelled.length },
-            ]}
-          />
-          <div className={groups[tab].length ? 'md:bg-milk-white md:border md:border-vanilla-300 md:rounded-[20px] md:overflow-hidden' : 'panel'}>
-            {groups[tab].length === 0 ? (
-              <EmptyState title={`No ${tab} orders`} hint={orders.length ? undefined : 'The first order will appear here.'} />
-            ) : (
-              <ul className="max-md:space-y-2.5 md:divide-y md:divide-vanilla-300">
-                {groups[tab].map((o) => (
-                  <li key={o.id} className="max-md:bg-milk-white max-md:border max-md:border-vanilla-300 max-md:rounded-[20px] max-md:overflow-hidden">
-                    <Link to={`/admin/orders?orderId=${o.id}`} className="px-4 md:px-5 py-4 flex items-start justify-between gap-4 hover:bg-vanilla-100">
-                      <span className="min-w-0">
-                        <span className="block text-sm font-bold">{o.order_number}</span>
-                        <span className="block text-sm text-chocolate-700 mt-0.5">{summarizeItems(o.items)}</span>
-                        <span className="block text-xs text-chocolate-500 mt-1">{formatDateTime(o.created_at)}</span>
-                      </span>
-                      <StatusBadge status={o.status} />
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
-
-        <section className="panel p-4 md:p-6">
-          <h2 className="section-title">Ordered so far</h2>
-          <p className="text-sm text-chocolate-600">{ingredientTotals.length ? 'Leaves out cancelled and rejected orders.' : 'Nothing yet.'}</p>
-          {ingredientTotals.length > 0 && (
-            <ul className="mt-2 divide-y divide-vanilla-300">
-              {ingredientTotals.map((it) => (
-                <li key={`${it.material_name}-${it.unit}`} className="py-2.5 flex items-center gap-3 text-sm">
-                  <BrandIllustration name={it.image_path} alt="" className="w-11 h-11 picture" />
-                  <span className="flex-1 min-w-0 font-semibold">{it.material_name}</span>
-                  <span className="font-bold tabular-nums whitespace-nowrap">{formatQty(it.total_quantity, it.unit)}</span>
-                </li>
+      {/* Ingredient Quantity Summaries Grouped by Unit (No cross-unit addition!) */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-5 bg-milk-white rounded-[20px] border border-vanilla-300/80 p-5 shadow-soft space-y-3">
+          <h3 className="font-display font-bold text-base text-dark-chocolate">Ordered Totals by Unit</h3>
+          {unitSummaries.length === 0 ? (
+            <p className="text-xs text-chocolate-400">No completed or active orders yet.</p>
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5">
+              {unitSummaries.map((u: any) => (
+                <div key={u.unit} className="p-3 rounded-xl bg-vanilla-100/80 border border-vanilla-200">
+                  <span className="text-[11px] font-bold text-chocolate-500 block">{u.unit}</span>
+                  <span className="font-display font-bold text-2xl text-dark-chocolate tabular-nums">{u.total_quantity}</span>
+                  <span className="text-[10px] text-chocolate-400 block">{u.distinct_materials} material(s)</span>
+                </div>
               ))}
-            </ul>
+            </div>
           )}
-        </section>
-      </div>
+        </div>
 
-      <Button className="md:hidden w-full" size="lg" variant={branch.status === 'Active' ? 'danger' : 'success'} onClick={toggleActive}>
-        {branch.status === 'Active' ? `Deactivate ${name}` : `Activate ${name}`}
-      </Button>
+        <div className="lg:col-span-7 bg-milk-white rounded-[20px] border border-vanilla-300/80 p-5 shadow-soft space-y-3">
+          <h3 className="font-display font-bold text-base text-dark-chocolate">Materials Ordered by Branch</h3>
+          {ingredientTotals.length === 0 ? (
+            <p className="text-xs text-chocolate-400">No material quantities recorded yet.</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto">
+              {ingredientTotals.map((it: any, idx: number) => (
+                <div key={idx} className="p-2.5 rounded-xl bg-vanilla-100/60 border border-vanilla-200 flex items-center justify-between text-xs">
+                  <div className="flex items-center space-x-2 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-milk-white p-0.5 shrink-0 overflow-hidden">
+                      <BrandIllustration name={it.image_path} className="w-full h-full rounded" />
+                    </div>
+                    <span className="font-bold text-dark-chocolate truncate">{it.material_name}</span>
+                  </div>
+                  <span className="font-extrabold text-caramel-brown tabular-nums ml-2 shrink-0">
+                    {it.total_quantity} {it.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
 
-      <Modal
-        isOpen={dialog === 'edit'}
-        onClose={() => setDialog(null)}
-        title="Edit branch"
-        description={`${branch.branch_code}. The branch ID can't be changed.`}
-        maxWidth="xl"
-        phone="page"
-        footer={
-          <ModalActions phone="page">
-            <Button variant="ghost" className="max-md:border-[1.5px] max-md:border-dark-chocolate max-md:text-dark-chocolate" onClick={() => setDialog(null)}>Go back</Button>
-            <Button type="submit" form="branch-form" disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</Button>
-          </ModalActions>
-        }
-      >
-        <form id="branch-form" onSubmit={save} className="space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {input('name', 'Branch name')}
-            {input('location', 'Location')}
-            {input('contact_person', 'Contact person')}
-            {input('phone', 'Phone (optional)', false)}
+      {/* Branch Order History */}
+      <section className="bg-milk-white rounded-[20px] border border-vanilla-300/80 p-5 shadow-soft space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="font-display font-bold text-base text-dark-chocolate">Branch Order History</h3>
+          <div className="flex space-x-1 bg-vanilla-100 p-1 rounded-btn">
+            {[
+              { k: 'active', l: `Active (${activeOrders.length})` },
+              { k: 'completed', l: `Completed (${completedOrders.length})` },
+              { k: 'cancelled', l: `Cancelled (${cancelledOrders.length})` },
+            ].map((t) => (
+              <button
+                key={t.k}
+                onClick={() => setOrderTab(t.k as any)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold ${orderTab === t.k ? 'bg-waffle-yellow text-dark-chocolate' : 'text-chocolate-500'}`}
+              >
+                {t.l}
+              </button>
+            ))}
           </div>
-          <OwnerFields value={form} onChange={(changes) => setForm((f) => ({ ...f, ...changes }))} />
-          {formErr && <Notice>{formErr}</Notice>}
-        </form>
-      </Modal>
+        </div>
 
-      <Modal isOpen={dialog === 'password'} onClose={() => setDialog(null)} title={`New password for ${name}`} description="They'll be signed out everywhere and need this one to get back in." maxWidth="sm">
-        <form onSubmit={save} className="space-y-4">
-          <PasswordField label="New password" autoComplete="new-password" required minLength={6} hint="At least 6 characters. Share it with them yourself." value={password} onChange={(e) => setPassword(e.target.value)} />
-          {formErr && <Notice>{formErr}</Notice>}
-          <ModalActions>
-            <Button variant="ghost" onClick={() => setDialog(null)}>Go back</Button>
-            <Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Set password'}</Button>
-          </ModalActions>
+        {visibleOrders.length === 0 ? (
+          <p className="text-xs text-chocolate-400 text-center py-6">No orders in this section.</p>
+        ) : (
+          <div className="space-y-2.5">
+            {visibleOrders.map((o: any) => (
+              <div
+                key={o.id}
+                onClick={() => navigate(`/admin/orders?orderId=${o.id}`)}
+                className="cursor-pointer p-3.5 rounded-2xl bg-vanilla-100/60 hover:bg-vanilla-100 border border-vanilla-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+              >
+                <div>
+                  <span className="font-bold text-dark-chocolate">{o.order_number}</span>
+                  <span className="ml-2 font-semibold text-caramel-brown">{o.status}</span>
+                  <p className="text-chocolate-500 mt-0.5">
+                    {o.items.map((i: any) => `${i.material_name_snapshot} (${i.quantity} ${i.unit_snapshot})`).join(' • ')}
+                  </p>
+                </div>
+                <span className="text-chocolate-400 text-[11px]">{new Date(o.created_at).toLocaleString()}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <Modal isOpen={resetOpen} onClose={() => setResetOpen(false)} title={`Reset Password: ${branch.branch_code}`} maxWidth="sm">
+        <form onSubmit={handleResetPassword} className="space-y-4">
+          <div>
+            <label className="block text-xs font-bold text-chocolate-700 mb-1">New Password *</label>
+            <input type="password" required minLength={6} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Min 6 characters" className="w-full px-3 py-2 text-xs rounded-btn border border-vanilla-300" />
+          </div>
+          <div className="flex justify-end space-x-2">
+            <Button type="button" variant="secondary" onClick={() => setResetOpen(false)}>Cancel</Button>
+            <Button type="submit" disabled={resetSaving}>{resetSaving ? 'Updating...' : 'Save Password'}</Button>
+          </div>
         </form>
       </Modal>
     </PageTransition>
