@@ -1,15 +1,15 @@
-import { Router } from 'express';
 import { dbQuery } from '../db.js';
+import { createRouter } from '../http.js';
 
-const router = Router();
+const router = createRouter();
 
 const startTime = Date.now();
 
 // System Connectivity & Health Check
-router.get('/', (_req, res) => {
+router.get('/', async (_req, res) => {
   let dbStatus = 'Disconnected';
   try {
-    const test = dbQuery.get('SELECT 1 as alive');
+    const test = await dbQuery.get('SELECT 1 as alive');
     if (test && test.alive === 1) {
       dbStatus = 'Connected';
     }

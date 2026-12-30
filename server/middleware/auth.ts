@@ -1,8 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import { dbQuery } from '../db.js';
-
-export const JWT_SECRET = process.env.JWT_SECRET || 'waffle_wisk_secret_key_2026_super_secure';
+import { TokenPayload, readToken } from '../session.js';
 
 export type AppRole = 'ADMIN' | 'BRANCH';
 export type CanonicalRole = 'ADMIN' | 'BRANCH';
@@ -21,28 +19,34 @@ export interface AuthUser {
   branch_id?: number | null;
   branch_code?: string | null;
   branch_name?: string | null;
+  /** CUSTOMER branches buy; OWN ones are the shop's carts and are never charged */
+  branch_ownership?: 'OWN' | 'CUSTOMER' | null;
 }
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
 }
 
-export function authenticateToken(req: AuthenticatedRequest, res: Response, next: NextFunction): any {
+export async function authenticateToken(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<any> {
   const authHeader = req.headers['authorization'];
-  const headerToken = authHeader && authHeader.split(' ')[1];
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
-  const token = headerToken || queryToken;
+  const token = authHeader && authHeader.split(' ')[1];
 
   if (!token) {
     return res.status(401).json({ error: 'Access token required' });
   }
 
+  let decoded: TokenPayload;
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as AuthUser;
+    decoded = readToken(token);
+  } catch {
+    return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+  }
+
+  try {
     // Verify active user & active branch in DB on every request
-    const dbUser = dbQuery.get(
-      `SELECT u.id, u.name, u.email, u.username, u.role, u.status, u.branch_id,
-              b.branch_code, b.name as branch_name, b.status as branch_status
+    const dbUser = await dbQuery.get(
+      `SELECT u.id, u.name, u.email, u.username, u.role, u.status, u.branch_id, u.token_version,
+              b.branch_code, b.name as branch_name, b.status as branch_status, b.ownership as branch_ownership
        FROM users u
        LEFT JOIN hq_branches b ON u.branch_id = b.id
        WHERE u.id = ?`,
@@ -53,9 +57,13 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
       return res.status(401).json({ error: 'Account is inactive or unavailable' });
     }
 
+    if ((decoded.v ?? 0) !== Number(dbUser.token_version)) {
+      return res.status(401).json({ error: 'The password for this account was changed. Please sign in again.' });
+    }
+
     const canonicalRole = normalizeRole(dbUser.role);
-    if (canonicalRole === 'BRANCH' && dbUser.branch_status && dbUser.branch_status !== 'Active') {
-      return res.status(403).json({ error: 'This branch account has been deactivated by Main Admin.' });
+    if (canonicalRole === 'BRANCH' && dbUser.branch_status !== 'Active') {
+      return res.status(401).json({ error: 'The warehouse admin has switched off this branch account.' });
     }
 
     req.user = {
@@ -67,10 +75,12 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
       branch_id: dbUser.branch_id || null,
       branch_code: dbUser.branch_code || null,
       branch_name: dbUser.branch_name || null,
+      branch_ownership: dbUser.branch_ownership || null,
     };
     return next();
-  } catch {
-    return res.status(403).json({ error: 'Invalid or expired token' });
+  } catch (err) {
+    // The database could not answer. That says nothing about the session, so don't sign anyone out.
+    return next(err);
   }
 }
 

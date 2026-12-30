@@ -5,6 +5,7 @@ import {
   HqBranch,
   HqMaterial,
   HqOrder,
+  OrderAmounts,
   HqStockMovement,
   HqNotification,
   Category,
@@ -32,6 +33,31 @@ export function removeAuthToken() {
   localStorage.removeItem('waffle_token');
 }
 
+/** Why a session ended and where the person was, kept across the reload to the login page. */
+const ENDED_KEY = 'waffle_session_ended';
+export interface SessionEnded {
+  reason: string;
+  from: string;
+}
+export function readSessionEnded(): SessionEnded | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(ENDED_KEY) || 'null');
+  } catch {
+    return null;
+  }
+}
+export const clearSessionEnded = () => sessionStorage.removeItem(ENDED_KEY);
+
+/** Management and branches sign in on separate pages. */
+export const loginPathFor = (pathname: string) => (/^\/admin(\/|$)/.test(pathname) ? '/admin/login' : '/login');
+
+/** status 0 means the server could not be reached at all. */
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public data: any = null) {
+    super(message);
+  }
+}
+
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers: Record<string, string> = {
@@ -53,17 +79,23 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       headers,
     });
   } catch {
-    throw new Error('Network error: Unable to connect to Waffle HQ server.');
+    throw new ApiError(0, "Can't reach Waffle HQ. Check your connection and try again.");
   }
 
   const isLoginRequest = endpoint.startsWith('/auth/login');
 
   if (response.status === 401 && !isLoginRequest) {
+    // The password was changed on this device while this request was on its way: the new session is fine
+    if (token && getAuthToken() && getAuthToken() !== token) throw new ApiError(0, 'Please try that again.');
     removeAuthToken();
-    if (window.location.pathname !== '/login') {
-      window.location.href = '/login';
+    const reason: string = (await response.json().catch(() => null))?.error || 'Your session has expired. Please sign in again.';
+    const { pathname, search } = window.location;
+    const loginPath = loginPathFor(pathname);
+    if (pathname !== loginPath) {
+      if (token) sessionStorage.setItem(ENDED_KEY, JSON.stringify({ reason, from: pathname + search } satisfies SessionEnded));
+      window.location.href = loginPath;
     }
-    throw new Error('Session expired. Please sign in again.');
+    throw new ApiError(401, reason);
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -71,18 +103,18 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (!contentType.includes('application/json') || rawText.trim().startsWith('<!DOCTYPE') || rawText.trim().startsWith('<html')) {
     console.error(`Non-JSON response from ${API_BASE}${endpoint} (HTTP ${response.status}):`, rawText.slice(0, 300));
-    throw new Error(`Server returned an unexpected HTML response (HTTP ${response.status}).`);
+    throw new ApiError(response.ok ? 502 : response.status, 'Waffle HQ is not responding properly. Please try again in a moment.');
   }
 
   let data: any;
   try {
     data = JSON.parse(rawText);
   } catch {
-    throw new Error('Server returned invalid JSON.');
+    throw new ApiError(502, 'Waffle HQ is not responding properly. Please try again in a moment.');
   }
 
   if (!response.ok) {
-    throw new Error(data.error || `Request failed (${response.status})`);
+    throw new ApiError(response.status, data.error || `Request failed (${response.status})`, data);
   }
 
   return data as T;
@@ -97,7 +129,8 @@ export const api = {
     }),
   getCurrentUser: () => request<{ user: User; settings: BusinessSettings }>('/auth/me'),
   changePassword: (data: any) =>
-    request<{ message: string }>('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
+    request<{ message: string; token: string }>('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
+  getStreamTicket: () => request<{ ticket: string }>('/auth/stream-ticket', { method: 'POST' }),
 
   // Waffle HQ Overview & Branches
   hqGetOverview: () => request<any>('/hq/branches/overview'),
@@ -136,6 +169,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ delta, reason }),
     }),
+  /** Saves shelf counts together. Refused as a whole (409, with `conflicts`) if any `expected` figure has moved since. */
+  hqSaveCounts: (counts: Array<{ material_id: number; counted: number; expected: number; reason: string }>) =>
+    request<HqMaterial[]>('/hq/inventory/counts', { method: 'POST', body: JSON.stringify({ counts }) }),
   hqGetMovements: (params?: { type?: string; material_id?: string; search?: string }) => {
     const q = new URLSearchParams();
     if (params?.type) q.append('type', params.type);
@@ -145,17 +181,19 @@ export const api = {
   },
 
   // Waffle HQ Orders
-  hqGetOrders: (params?: { status?: string; branch_id?: string; search?: string; start_date?: string; end_date?: string }) => {
+  hqGetOrders: (params?: { status?: string; branch_id?: string; search?: string; from?: string; to?: string }) => {
     const q = new URLSearchParams();
     if (params?.status) q.append('status', params.status);
     if (params?.branch_id) q.append('branch_id', params.branch_id);
     if (params?.search) q.append('search', params.search);
-    if (params?.start_date) q.append('start_date', params.start_date);
-    if (params?.end_date) q.append('end_date', params.end_date);
+    if (params?.from) q.append('from', params.from);
+    if (params?.to) q.append('to', params.to);
     return request<HqOrder[]>(`/hq/orders?${q.toString()}`);
   },
   hqGetOrder: (id: string | number) => request<HqOrder>(`/hq/orders/${id}`),
-  hqPlaceOrder: (data: { items: Array<{ material_id: number; quantity: number }>; notes?: string; idempotency_key: string; branch_id?: number }) =>
+  hqQuote: (items: Array<{ material_id: number; quantity: number }>) =>
+    request<OrderAmounts & { items?: Array<{ material_id: number; taxable_paise: number }> }>('/hq/orders/quote', { method: 'POST', body: JSON.stringify({ items }) }),
+  hqPlaceOrder: (data: { items: Array<{ material_id: number; quantity: number }>; notes?: string; idempotency_key: string; expected_total_paise?: number; branch_id?: number }) =>
     request<HqOrder>('/hq/orders', { method: 'POST', body: JSON.stringify(data) }),
   hqUpdateOrderStatus: (id: number, status: string, notes?: string) =>
     request<HqOrder>(`/hq/orders/${id}/status`, {
@@ -172,6 +210,7 @@ export const api = {
   getSettings: () => request<BusinessSettings>('/settings'),
   updateSettings: (data: Partial<BusinessSettings>) =>
     request<BusinessSettings>('/settings', { method: 'PUT', body: JSON.stringify(data) }),
+  getBackups: () => request<{ online: boolean; count: number; last: string | null }>('/settings/backups'),
   getSystemStatus: () => request<SystemStatus>('/status'),
 
   // Legacy endpoints preserved for any unused pages

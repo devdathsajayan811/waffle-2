@@ -1,175 +1,111 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, ClipboardCheck, Package, Truck, ShoppingBasket, XCircle } from 'lucide-react';
+import { useParams } from 'react-router-dom';
 import { api } from '@/services/api';
 import { HqOrder } from '@/types';
+import { useBasket } from '@/context/BasketContext';
 import { useRealtime } from '@/hooks/useRealtime';
+import { useOrderActions } from '@/hooks/useOrderActions';
 import { OrderStatusTracker } from '@/components/ui/order-status-tracker';
 import { PackageTrackerCard } from '@/components/ui/tracker-card';
 import { Button } from '@/components/ui/button';
+import { LoadError, OrderItemList, PhoneActionBar, PriceSummary, SubPageHeader, useFeedback } from '@/components/shared';
 import { PageTransition, SkeletonCard } from '@/components/MotionPrimitives';
-
-const STEPS = [
-  { status: 'Order Placed', label: 'Order Placed', icon: ShoppingBasket },
-  { status: 'Approved', label: 'Approved', icon: ClipboardCheck },
-  { status: 'Preparing', label: 'Preparing', icon: Package },
-  { status: 'Dispatched', label: 'Dispatched', icon: Truck },
-  { status: 'Delivered', label: 'Delivered', icon: CheckCircle2 },
-];
+import { dateInText, shortBranch } from '@/lib/format';
+import { roleMayTransition } from '../../../shared/rules';
 
 export const BranchOrderTracking: React.FC = () => {
   const { id } = useParams();
-  const navigate = useNavigate();
+  const { liveMaterials, addToBasket, setDrawerOpen } = useBasket();
+  const { toast } = useFeedback();
   const [order, setOrder] = useState<HqOrder | null>(null);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [updating, setUpdating] = useState(false);
 
-  const loadOrder = async () => {
-    if (!id) return;
+  const load = async () => {
     try {
-      setOrder(await api.hqGetOrder(id));
+      setOrder(await api.hqGetOrder(id!));
       setError(null);
     } catch (err: any) {
-      setError(err.message || 'Unable to load order');
-    } finally {
-      setLoading(false);
+      setError(err.message);
     }
   };
-
   useEffect(() => {
-    loadOrder();
+    setOrder(null);
+    load();
   }, [id]);
-
   useRealtime((evt, data) => {
-    if ((evt === 'order:updated' && (!data?.order_id || String(data.order_id) === String(id))) || evt === 'focus:revalidate') {
-      loadOrder();
-    }
+    if ((evt === 'order:updated' && (!data?.order_id || String(data.order_id) === id)) || evt === 'focus:revalidate') load();
   });
+  const { busyId, cancel, confirmReceipt } = useOrderActions(setOrder);
 
-  const handleAction = async (nextStatus: 'Cancelled' | 'Delivered') => {
-    if (!order) return;
-    setUpdating(true);
-    try {
-      setOrder(await api.hqUpdateOrderStatus(order.id, nextStatus));
-    } catch (err: any) {
-      alert(err.message || 'Action failed');
-    } finally {
-      setUpdating(false);
-    }
-  };
-
-  if (loading && !order) return <SkeletonCard className="h-72 max-w-4xl mx-auto" />;
-
-  if (error || !order) {
+  const parent = { to: '/branch/orders', label: 'My orders' };
+  if (!order) {
     return (
-      <div className="max-w-xl mx-auto p-8 bg-milk-white rounded-[22px] border border-vanilla-300 text-center space-y-3">
-        <p className="font-bold text-rose-800 text-sm">{error || 'Order not found'}</p>
-        <Button onClick={() => navigate('/branch/orders')}>Back to My Orders</Button>
+      <div className="space-y-5">
+        <SubPageHeader title="Order" parent={parent} />
+        {error ? <LoadError message={error} onRetry={load} /> : <SkeletonCard className="h-72" />}
       </div>
     );
   }
 
-  const currentIdx = STEPS.findIndex((s) => s.status === order.status);
-  const isTerminated = order.status === 'Cancelled' || order.status === 'Rejected';
-  const canCancel = ['Order Placed', 'Approved', 'Preparing'].includes(order.status);
-  const canConfirmDelivery = order.status === 'Dispatched';
+  const busy = busyId === order.id;
+  const closed = ['Delivered', 'Cancelled', 'Rejected'].includes(order.status);
+  const rejection = order.status === 'Rejected' && order.history?.find((h) => h.updated_status === 'Rejected')?.notes;
+
+  const orderAgain = () => {
+    let missed = 0;
+    for (const it of order.items) {
+      const m = liveMaterials.find((x) => x.id === it.material_id);
+      if (!m || addToBasket(m, it.quantity) < it.quantity) missed++;
+    }
+    if (missed) toast(`${missed} of ${order.items.length} items couldn't be added in full because of current stock.`, 'error');
+    setDrawerOpen(true);
+  };
+
+  // The one thing to do next: beside the status on larger screens, along the bottom edge on phones
+  const action = (size?: 'lg') =>
+    order.status === 'Dispatched' ? (
+      <Button size="lg" variant="dark" disabled={busy} onClick={() => confirmReceipt(order)}>Confirm it&apos;s arrived</Button>
+    ) : roleMayTransition(order.status, 'Cancelled', 'BRANCH') ? (
+      <Button size={size} variant="danger" disabled={busy} onClick={() => cancel(order)}>Cancel order</Button>
+    ) : null;
+  const phoneAction = closed ? <Button size="lg" onClick={orderAgain}>Order these again</Button> : action('lg');
 
   return (
-    <PageTransition className="space-y-6 max-w-4xl mx-auto">
-      <button onClick={() => navigate('/branch/orders')} className="text-xs font-bold text-chocolate-600 hover:text-dark-chocolate flex items-center space-x-1">
-        <ArrowLeft className="w-3.5 h-3.5" />
-        <span>Back to My Orders</span>
-      </button>
+    <PageTransition className="space-y-4 md:space-y-5">
+      <SubPageHeader title={order.order_number} parent={parent} description={`Placed ${dateInText(order.created_at)} by ${shortBranch(order.requested_by_name)}`}>
+        {closed && <Button variant="outline" onClick={orderAgain}>Order these again</Button>}
+      </SubPageHeader>
 
-      {/* Main Status Card */}
-      <OrderStatusTracker
-        orderId={order.order_number}
-        branchId={order.branch_code}
-        branchName={order.branch_name}
-        status={order.status}
-        orderPlacedAt={order.created_at}
-        dispatchedAt={order.dispatched_at}
-        deliveredAt={order.delivered_at}
-        items={order.items.map((i) => ({
-          material_id: i.material_id,
-          material_name: i.material_name_snapshot,
-          quantity: i.quantity,
-          unit: i.unit_snapshot,
-          image_path: i.image_path_snapshot,
-        }))}
-      />
-
-      {/* Visual Delivery Timeline */}
-      {!isTerminated && (
-        <section className="bg-milk-white rounded-[22px] border border-vanilla-300/80 p-5 sm:p-6 shadow-soft space-y-4">
-          <h3 className="font-display font-bold text-base text-dark-chocolate">Delivery Progress</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
-            {STEPS.map((step, idx) => {
-              const Icon = step.icon;
-              const isCompleted = idx < currentIdx || (order.status === 'Delivered' && idx === 4);
-              const isActive = idx === currentIdx && order.status !== 'Delivered';
-              const histEntry = order.history?.find((h) => h.updated_status === step.status);
-
-              return (
-                <div
-                  key={step.status}
-                  className={`p-3 rounded-2xl border transition-colors ${
-                    isActive
-                      ? 'bg-waffle-yellow/35 border-waffle-yellow text-dark-chocolate'
-                      : isCompleted
-                      ? 'bg-pistachio-green/45 border-emerald-200 text-emerald-950'
-                      : 'bg-vanilla-100/50 border-vanilla-200 text-chocolate-400'
-                  }`}
-                >
-                  <div className="flex items-center space-x-2 mb-1">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="text-xs font-extrabold">{step.label}</span>
-                  </div>
-                  <p className="text-[10px]">
-                    {histEntry ? new Date(histEntry.created_at).toLocaleString() : isActive ? 'In progress' : 'Pending'}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* Package Tracker Card with QR */}
-      <PackageTrackerCard
-        status={order.status}
-        packageNumber={order.order_number}
-        destination={`${order.branch_name} (${order.branch_code})`}
-        date={new Date(order.dispatched_at || order.created_at).toLocaleString()}
-        qrCodeValue={`${window.location.origin}/branch/orders/${order.id}`}
-        packageImage="/assets/delivery-boxes.svg"
-      />
-
-      {/* Action Buttons */}
-      {(canCancel || canConfirmDelivery) && (
-        <div className="bg-milk-white rounded-[20px] border border-vanilla-300/80 p-4 flex flex-wrap items-center justify-between gap-3 shadow-soft">
-          <p className="text-xs text-chocolate-600 font-medium">
-            {canConfirmDelivery
-              ? 'Have the ingredients arrived at your cart? Confirm delivery to complete this order.'
-              : 'Need to change this order? Cancelling releases all reserved stock immediately.'}
-          </p>
-          <div className="flex gap-2">
-            {canCancel && (
-              <Button variant="danger" disabled={updating} onClick={() => handleAction('Cancelled')}>
-                <XCircle className="w-4 h-4" />
-                <span>Cancel Order</span>
-              </Button>
-            )}
-            {canConfirmDelivery && (
-              <Button variant="success" size="lg" disabled={updating} onClick={() => handleAction('Delivered')}>
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Confirm Receipt</span>
-              </Button>
-            )}
-          </div>
+      {rejection && (
+        <div className="p-4 md:px-5 rounded-[14px] bg-strawberry-pink text-rose-950 text-sm">
+          <p className="font-bold">Reason from the warehouse</p>
+          <p className="mt-0.5">{rejection}</p>
         </div>
       )}
+
+      <OrderStatusTracker order={order}>{action()}</OrderStatusTracker>
+      {phoneAction && <PhoneActionBar><div className="grid">{phoneAction}</div></PhoneActionBar>}
+
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-5 items-start">
+        <section className="panel p-4 md:p-6">
+          <h2 className="section-title mb-1">Items</h2>
+          <OrderItemList items={order.items} />
+          <PriceSummary amounts={order} className="mt-3 pt-4 border-t border-vanilla-300" />
+          {order.notes && (
+            <div className="mt-3 pt-4 border-t border-vanilla-300">
+              <p className="text-sm font-semibold">Your note</p>
+              <p className="text-sm text-chocolate-700 whitespace-pre-line">{order.notes}</p>
+            </div>
+          )}
+        </section>
+        <PackageTrackerCard
+          packageNumber={order.order_number}
+          destination={`${shortBranch(order.branch_name)} (${order.branch_code})`}
+          address={order.branch_location}
+          qrCodeValue={`${window.location.origin}/branch/orders/${order.id}`}
+          moving={order.status === 'Dispatched'}
+        />
+      </div>
     </PageTransition>
   );
 };

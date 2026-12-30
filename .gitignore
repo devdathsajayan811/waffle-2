@@ -13,16 +13,17 @@ build/
 *.sqlite
 *.sqlite3
 *.sqlite-journal
-waffle_wisk.db
+waffle_wisk.db*
+backups/
 
 # User uploaded files (keep uploads folder structure via .gitkeep)
 uploads/*
 !uploads/.gitkeep
 
 # Environment variables & secrets
-.env.development.local
-.env.test.local
-.env.production.local
+.env
+.env.*
+!.env.example
 
 # Logs
 logs/
