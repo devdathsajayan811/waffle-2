@@ -59,7 +59,7 @@ export const AdminSettings: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [backups, setBackups] = useState<{ count: number; last: string | null } | null>(null);
+  const [backups, setBackups] = useState<{ online: boolean; count: number; last: string | null } | null>(null);
   useEffect(() => {
     api.getBackups().then(setBackups, () => {});
   }, []);
@@ -117,7 +117,9 @@ export const AdminSettings: React.FC = () => {
           <section className="panel p-4 md:p-7">
             <h2 className="section-title">Backups</h2>
             <p className="text-sm text-chocolate-700 mt-1">
-              {backups.last
+              {backups.online
+                ? 'Your data is kept in Turso, the online database, which makes its own backups. To go back to an earlier time, use the Turso dashboard. How far back you can go depends on your Turso plan.'
+                : backups.last
                 ? `Last backup: ${dateInText(backups.last)}. The server makes one every day and keeps the newest 14 (${backups.count} so far).`
                 : 'There is no backup yet. Check the server log if this stays here.'}
             </p>

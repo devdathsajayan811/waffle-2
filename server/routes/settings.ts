@@ -1,12 +1,12 @@
-import { Router, Response } from 'express';
-import { listBackups } from '../backup.js';
+import { Response } from 'express';
 import { dbQuery } from '../db.js';
 import { broadcastEvent } from '../events.js';
-import { text } from '../http.js';
+import { createRouter, text } from '../http.js';
 import { STATES, gstinProblem, isGstStatus, looksLikePhone } from '../../shared/gst.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
+import { tursoUrl } from '../security.js';
 
-const router = Router();
+const router = createRouter();
 
 function settingsProblem(next: any, saved: any): string | null {
   if (next.phone && next.phone !== saved.phone && !looksLikePhone(next.phone)) return "That phone number doesn't look right.";
@@ -21,19 +21,21 @@ function settingsProblem(next: any, saved: any): string | null {
 }
 
 // Get Business Settings
-router.get('/', authenticateToken, (_req, res) => {
-  const settings = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+router.get('/', authenticateToken, async (_req, res) => {
+  const settings = await dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
   return res.json(settings);
 });
 
 // When the data was last backed up (Admin Only)
-router.get('/backups', authenticateToken, requireRole('ADMIN'), (_req, res) => {
+router.get('/backups', authenticateToken, requireRole('ADMIN'), async (_req, res) => {
+  if (tursoUrl) return res.json({ online: true, count: 0, last: null });
+  const { listBackups } = await import('../backup.js');
   const backups = listBackups();
-  return res.json({ count: backups.length, last: backups[0]?.createdAt ?? null });
+  return res.json({ online: false, count: backups.length, last: backups[0]?.createdAt ?? null });
 });
 
 // Update Business Settings (Admin Only)
-router.put('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.put('/', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   // Only fields present in the request change; everything else keeps its saved value
   const fields = ['business_name', 'logo_url', 'address', 'phone', 'email', 'gstin', 'gst_status', 'state_code', 'currency_symbol', 'receipt_footer'];
   const numeric = ['default_gst_percent', 'low_stock_threshold_default'];
@@ -49,13 +51,13 @@ router.put('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequ
   if (changes.some(([f, v]) => f === 'business_name' && !v)) {
     return res.status(400).json({ error: 'Brand name is required' });
   }
-  const saved = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+  const saved = await dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
   const next = { ...saved, ...Object.fromEntries(changes) };
   const problem = settingsProblem(next, saved);
   if (problem) return res.status(400).json({ error: problem });
 
   if (changes.length) {
-    dbQuery.run(
+    await dbQuery.run(
       `UPDATE business_settings SET ${changes.map(([f]) => `${f} = ?`).join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = 1`,
       changes.map(([, v]) => v)
     );
@@ -63,12 +65,12 @@ router.put('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequ
 
   // What customers pay may have changed
   if (['gst_status', 'state_code', 'price_includes_gst'].some((k) => next[k] !== saved[k])) {
-    broadcastEvent('inventory:updated', { action: 'tax_changed' });
+    await broadcastEvent('inventory:updated', { action: 'tax_changed' });
   }
 
-  const updated = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+  const updated = await dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
 
-  dbQuery.run(
+  await dbQuery.run(
     `INSERT INTO audit_logs (action, user_id, user_name, user_role, description) VALUES (?, ?, ?, ?, ?)`,
     ['UPDATE_SETTINGS', req.user!.id, req.user!.name, req.user!.role, 'Updated business settings & POS configuration']
   );

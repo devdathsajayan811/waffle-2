@@ -1,14 +1,14 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken, requireRole } from '../middleware/auth.js';
 import { shopTax } from '../pricing.js';
 import { GST_RATES, GstStatus } from '../../shared/gst.js';
 import { rupeesToPaise, saleProblem } from '../../shared/pricing.js';
 import { broadcastEvent } from '../events.js';
-import { HttpError, sendError, text } from '../http.js';
+import { createRouter, HttpError, sendError, text } from '../http.js';
 import { CATEGORIES, UNITS, isCountedUnit, orderableQuantity, roundQty, stockStatus } from '../../shared/rules.js';
 
-const router = Router();
+const router = createRouter();
 
 const MATERIAL_SELECT = `
   SELECT m.*, ci.physical_quantity, ci.reserved_quantity, ci.updated_at as stock_updated_at,
@@ -47,14 +47,14 @@ export function presentMaterial(row: any, viewer: Viewer, gstStatus: GstStatus) 
   };
 }
 
-const loadMaterial = (id: number) => presentMaterial(dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [id]), 'ADMIN', shopTax().gst_status);
+const loadMaterial = async (id: number) => presentMaterial(await dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [id]), 'ADMIN', (await shopTax()).gst_status);
 
 // GET shared central inventory (Role-filtered: BRANCH never sees internal_cost)
-router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.get('/', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { category, search, available_only, sort } = req.query;
   const isAdmin = req.user!.role === 'ADMIN';
   const viewer: Viewer = isAdmin ? 'ADMIN' : req.user!.branch_ownership === 'CUSTOMER' ? 'CUSTOMER' : 'OWN';
-  const { gst_status } = shopTax();
+  const { gst_status } = await shopTax();
 
   let sql = `${MATERIAL_SELECT} WHERE 1=1`;
   const params: any[] = [];
@@ -71,7 +71,7 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
   }
   sql += ` ORDER BY m.name COLLATE NOCASE ASC`;
 
-  let rows = dbQuery.all(sql, params).map((r) => presentMaterial(r, viewer, gst_status));
+  let rows = (await dbQuery.all(sql, params)).map((r) => presentMaterial(r, viewer, gst_status));
   if (available_only === 'true') rows = rows.filter((r) => r.orderable_quantity > 0);
   if (sort === 'low_first') rows.sort((a, b) => a.available_quantity - b.available_quantity);
   if (sort === 'high_first') rows.sort((a, b) => b.available_quantity - a.available_quantity);
@@ -79,7 +79,7 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
 });
 
 // GET append-only stock movement history (Admin Only)
-router.get('/movements', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.get('/movements', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const { type, material_id, search } = req.query;
   let sql = `
     SELECT sm.*, m.name as material_name, m.sku, m.unit, m.image_path,
@@ -108,7 +108,7 @@ router.get('/movements', authenticateToken, requireRole('ADMIN'), (req: Authenti
   }
 
   sql += ` ORDER BY sm.created_at DESC, sm.id DESC LIMIT 500`;
-  return res.json(dbQuery.all(sql, params));
+  return res.json(await dbQuery.all(sql, params));
 });
 
 function readNumber(value: unknown, label: string, opts: { min: number; exclusive?: boolean }): number {
@@ -184,15 +184,15 @@ function readMaterial(body: any, existing?: any) {
   };
 }
 
-function nextSku(): string {
-  let n = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as m FROM hq_materials`)?.m || 0) + 1;
-  while (dbQuery.get(`SELECT id FROM hq_materials WHERE sku = ?`, [`MAT-${String(n).padStart(3, '0')}`])) n++;
+async function nextSku(): Promise<string> {
+  let n = Number((await dbQuery.get(`SELECT COALESCE(MAX(id), 0) as m FROM hq_materials`))?.m || 0) + 1;
+  while (await dbQuery.get(`SELECT id FROM hq_materials WHERE sku = ?`, [`MAT-${String(n).padStart(3, '0')}`])) n++;
   return `MAT-${String(n).padStart(3, '0')}`;
 }
 
 /** Change physical stock and write the matching ledger row. */
-function changePhysical(matId: number, delta: number, type: 'Stock added' | 'Stock adjusted', actor: string, reason: string) {
-  const mat = dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [matId]);
+async function changePhysical(matId: number, delta: number, type: 'Stock added' | 'Stock adjusted', actor: string, reason: string) {
+  const mat = await dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [matId]);
   if (!mat) throw new HttpError(404, 'Material not found');
   requireWhole(delta, mat.unit, 'Quantity');
 
@@ -210,8 +210,8 @@ function changePhysical(matId: number, delta: number, type: 'Stock added' | 'Sto
     );
   }
 
-  dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`, [nextPhys, matId]);
-  dbQuery.run(
+  await dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`, [nextPhys, matId]);
+  await dbQuery.run(
     `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, responsible_account, reason)
      VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
     [matId, type, delta, prevPhys, nextPhys, reserved, reserved, actor, reason]
@@ -221,7 +221,7 @@ function changePhysical(matId: number, delta: number, type: 'Stock added' | 'Sto
 
 // POST save shelf counts (Admin Only). Each count names the figure it was checked against, and if any of those has
 // moved since, nothing is saved: a count must never silently overwrite a delivery or dispatch made meanwhile.
-router.post('/counts', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.post('/counts', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const rows: any[] = Array.isArray(req.body.counts) ? req.body.counts : [];
     if (!rows.length) throw new HttpError(400, 'There are no counts to save.');
@@ -229,16 +229,17 @@ router.post('/counts', authenticateToken, requireRole('ADMIN'), (req: Authentica
       throw new HttpError(400, 'Each ingredient can be counted only once.');
     }
 
-    const updated = dbQuery.transaction(() => {
-      const work = rows.map((r) => {
-        const mat = dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [Number(r?.material_id)]);
+    const updated = await dbQuery.transaction(async () => {
+      const work: Array<{ mat: any; counted: number; expected: number; reason: string }> = [];
+      for (const r of rows) {
+        const mat = await dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [Number(r?.material_id)]);
         if (!mat) throw new HttpError(404, 'Material not found');
         const counted = readNumber(r.counted, `The count of ${mat.name}`, { min: 0 });
         requireWhole(counted, mat.unit, `The count of ${mat.name}`);
         const reason = text(r.reason);
         if (!reason) throw new HttpError(400, `Say what happened to ${mat.name}.`);
-        return { mat, counted, expected: readNumber(r.expected, 'The figure you checked against', { min: 0 }), reason };
-      });
+        work.push({ mat, counted, expected: readNumber(r.expected, 'The figure you checked against', { min: 0 }), reason });
+      }
 
       const conflicts = work
         .filter(({ mat, expected }) => roundQty(Number(mat.physical_quantity)) !== expected)
@@ -254,14 +255,16 @@ router.post('/counts', authenticateToken, requireRole('ADMIN'), (req: Authentica
         throw new HttpError(409, `${conflicts.map((c) => c.name).join(', ')} changed while you were counting. Nothing was saved.`, { conflicts });
       }
 
-      return work.map(({ mat, counted, reason }) => {
+      const saved = [];
+      for (const { mat, counted, reason } of work) {
         const delta = roundQty(counted - Number(mat.physical_quantity));
-        if (delta === 0) return loadMaterial(mat.id);
-        return changePhysical(mat.id, delta, 'Stock adjusted', req.user!.name, reason);
-      });
+        if (delta === 0) saved.push(await loadMaterial(mat.id));
+        else saved.push(await changePhysical(mat.id, delta, 'Stock adjusted', req.user!.name, reason));
+      }
+      return saved;
     });
 
-    broadcastEvent('inventory:updated', { action: 'stock_counted' });
+    await broadcastEvent('inventory:updated', { action: 'stock_counted' });
     return res.json(updated);
   } catch (err) {
     return sendError(res, err, 'Failed to save the counts');
@@ -269,29 +272,29 @@ router.post('/counts', authenticateToken, requireRole('ADMIN'), (req: Authentica
 });
 
 // POST create new raw material (Admin Only)
-router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.post('/', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const m = readMaterial(req.body);
     const initial = readNumber(req.body.initial_stock ?? 0, 'Initial stock', { min: 0 });
     requireWhole(initial, m.unit, 'Initial stock');
 
-    const created = dbQuery.transaction(() => {
-      const sku = text(req.body.sku).toUpperCase() || nextSku();
-      if (dbQuery.get(`SELECT id FROM hq_materials WHERE UPPER(sku) = ?`, [sku])) {
+    const created = await dbQuery.transaction(async () => {
+      const sku = text(req.body.sku).toUpperCase() || await nextSku();
+      if (await dbQuery.get(`SELECT id FROM hq_materials WHERE UPPER(sku) = ?`, [sku])) {
         throw new HttpError(409, `Material ID ${sku} is already in use.`);
       }
-      const matId = dbQuery.run(
+      const matId = (await dbQuery.run(
         `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost, price_paise, gst_rate, hsn_code)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [sku, m.name, m.category, m.description, m.image, m.unit, m.step, m.threshold, m.cost, m.price, m.rate, m.hsn]
-      ).lastInsertRowid;
-      dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [matId]);
+      )).lastInsertRowid;
+      await dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [matId]);
       return initial > 0
-        ? changePhysical(matId, initial, 'Stock added', req.user!.name, 'Initial material stock')
-        : loadMaterial(matId);
+        ? await changePhysical(matId, initial, 'Stock added', req.user!.name, 'Initial material stock')
+        : await loadMaterial(matId);
     });
 
-    broadcastEvent('inventory:updated', { material_id: created.id, action: 'created' });
+    await broadcastEvent('inventory:updated', { material_id: created.id, action: 'created' });
     return res.status(201).json(created);
   } catch (err) {
     return sendError(res, err, 'Failed to create material');
@@ -299,11 +302,11 @@ router.post('/', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedReq
 });
 
 // PUT edit or archive/restore a raw material (Admin Only)
-router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.put('/:id', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const matId = Number(req.params.id);
   try {
-    const updated = dbQuery.transaction(() => {
-      const existing = dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [matId]);
+    const updated = await dbQuery.transaction(async () => {
+      const existing = await dbQuery.get(`${MATERIAL_SELECT} WHERE m.id = ?`, [matId]);
       if (!existing) throw new HttpError(404, 'Material not found');
       const m = readMaterial(req.body, existing);
 
@@ -313,7 +316,7 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
       }
 
       const isActive = req.body.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
-      dbQuery.run(
+      await dbQuery.run(
         `UPDATE hq_materials
          SET name = ?, category = ?, description = ?, image_path = ?, unit = ?, quantity_increment = ?, low_stock_threshold = ?, internal_cost = ?, price_paise = ?, gst_rate = ?, hsn_code = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
@@ -321,7 +324,7 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
       );
       return loadMaterial(matId);
     });
-    broadcastEvent('inventory:updated', { material_id: matId, action: 'updated' });
+    await broadcastEvent('inventory:updated', { material_id: matId, action: 'updated' });
     return res.json(updated);
   } catch (err) {
     return sendError(res, err, 'Failed to update material');
@@ -329,14 +332,14 @@ router.put('/:id', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedR
 });
 
 // POST Add Stock to Central Warehouse (Admin Only)
-router.post('/:id/add-stock', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/add-stock', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const matId = Number(req.params.id);
   try {
     const qty = readNumber(req.body.quantity, 'Quantity to add', { min: 0, exclusive: true });
-    const updated = dbQuery.transaction(() =>
+    const updated = await dbQuery.transaction(() =>
       changePhysical(matId, qty, 'Stock added', req.user!.name, text(req.body.notes) || 'Stock received')
     );
-    broadcastEvent('inventory:updated', { material_id: matId, action: 'stock_added' });
+    await broadcastEvent('inventory:updated', { material_id: matId, action: 'stock_added' });
     return res.json(updated);
   } catch (err) {
     return sendError(res, err, 'Failed to add stock');
@@ -344,7 +347,7 @@ router.post('/:id/add-stock', authenticateToken, requireRole('ADMIN'), (req: Aut
 });
 
 // POST Adjust Stock with Mandatory Reason (Admin Only, prevents < 0 or < reserved)
-router.post('/:id/adjust', authenticateToken, requireRole('ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/adjust', authenticateToken, requireRole('ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const matId = Number(req.params.id);
   try {
     const delta = roundQty(Number(req.body.delta));
@@ -352,8 +355,8 @@ router.post('/:id/adjust', authenticateToken, requireRole('ADMIN'), (req: Authen
     if (!Number.isFinite(delta) || delta === 0) throw new HttpError(400, 'Enter how much the count changes by.');
     if (!reason) throw new HttpError(400, 'A reason is required for stock adjustments.');
 
-    const updated = dbQuery.transaction(() => changePhysical(matId, delta, 'Stock adjusted', req.user!.name, reason));
-    broadcastEvent('inventory:updated', { material_id: matId, action: 'stock_adjusted' });
+    const updated = await dbQuery.transaction(() => changePhysical(matId, delta, 'Stock adjusted', req.user!.name, reason));
+    await broadcastEvent('inventory:updated', { material_id: matId, action: 'stock_adjusted' });
     return res.json(updated);
   } catch (err) {
     return sendError(res, err, 'Stock adjustment failed');

@@ -6,6 +6,11 @@ type SyncListener = (eventName: string, data: any) => void;
 /** The server sends a heartbeat every 15 s. A proxy can hold a dead stream open, so silence means it is lost. */
 const SILENCE_LIMIT = 45000;
 
+/** Without a live stream, how often to ask whether anything changed. */
+const POLL_EVERY = 10000;
+/** However it hears about changes, a page refreshes itself at least this often. */
+const REFRESH_EVERY = 60000;
+
 const EVENTS = ['inventory:updated', 'order:updated', 'notification:created', 'branch:updated'];
 
 /**
@@ -36,9 +41,13 @@ function start(): () => void {
   let hasConnectedOnce = false;
   let lastSync = Date.now();
   let lastHeard = Date.now();
+  let lastPoll = Date.now();
+  let version: number | undefined;
+  let isStale = false;
 
   const revalidate = () => {
     lastSync = Date.now();
+    isStale = false;
     emit('focus:revalidate');
   };
 
@@ -46,7 +55,10 @@ function start(): () => void {
     try {
       const res = await fetch('/api/health');
       if (!res.ok) throw new Error();
-      polling = (await res.json())?.realtime === 'polling';
+      const health = await res.json();
+      polling = health?.realtime === 'polling';
+      if (version !== undefined && health.version !== version) isStale = true;
+      version = health.version;
       return true;
     } catch {
       return false;
@@ -112,12 +124,14 @@ function start(): () => void {
   const pollTimer = setInterval(async () => {
     if (es && Date.now() - lastHeard > SILENCE_LIMIT) return dropped();
     if (document.visibilityState !== 'visible') return;
-    if (Date.now() - lastSync < (polling ? 5000 : 60000)) return;
-    if (!polling) return revalidate();
+    const due = Date.now() - lastSync >= REFRESH_EVERY;
+    if (!polling) return due ? revalidate() : undefined;
+    if (Date.now() - lastPoll < POLL_EVERY) return;
+    lastPoll = Date.now();
     const ok = await checkHealth();
     if (closed) return;
     setConnected(ok);
-    if (ok) revalidate();
+    if (ok && (isStale || due)) revalidate();
   }, 5000);
 
   const onVisible = () => document.visibilityState === 'visible' && revalidate();

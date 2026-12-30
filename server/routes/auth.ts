@@ -1,16 +1,16 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { dbQuery } from '../db.js';
-import { HttpError, sendError, text } from '../http.js';
-import { assertMayTryPassword, clearWrongPasswords, recordWrongPassword } from '../loginLimit.js';
+import { createRouter, HttpError, sendError, text } from '../http.js';
+import { assertMayTryPassword, passwordWasRight } from '../loginLimit.js';
 import { endSessions, issueTicket, issueToken } from '../session.js';
 import { BLOCKED_PASSWORD_MESSAGE, isBlockedPassword } from '../security.js';
 import { AuthenticatedRequest, authenticateToken, normalizeRole } from '../middleware/auth.js';
 
-const router = Router();
+const router = createRouter();
 
 // Unified Login (Auto-detects ADMIN vs BRANCH role)
-router.post('/login', (req, res) => {
+router.post('/login', async (req, res) => {
   const term = text(req.body.identifier);
   const password = String(req.body.password ?? '');
 
@@ -18,7 +18,7 @@ router.post('/login', (req, res) => {
     return res.status(400).json({ error: 'Account ID / email and password are required' });
   }
 
-  const user = dbQuery.get(
+  const user = await dbQuery.get(
     `SELECT u.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone, b.status as branch_status, b.ownership as branch_ownership
      FROM users u
      LEFT JOIN hq_branches b ON u.branch_id = b.id
@@ -29,17 +29,16 @@ router.post('/login', (req, res) => {
   // One count per account, however it was typed: username, email or branch ID
   const account = user ? `user:${user.id}` : term.toLowerCase();
   try {
-    assertMayTryPassword(req.ip, account);
+    await assertMayTryPassword(req.ip, account);
   } catch (err) {
     return sendError(res, err, 'Sign-in failed');
   }
 
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    recordWrongPassword(req.ip, account);
     return res.status(401).json({ error: "That ID and password don't match an account. Check both and try again." });
   }
 
-  clearWrongPasswords(req.ip, account);
+  await passwordWasRight(req.ip, account);
 
   const canonicalRole = normalizeRole(user.role);
   if (user.status !== 'ACTIVE' || (canonicalRole === 'BRANCH' && user.branch_status !== 'Active')) {
@@ -55,9 +54,9 @@ router.post('/login', (req, res) => {
     });
   }
 
-  dbQuery.run('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
+  await dbQuery.run('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
 
-  dbQuery.run(
+  await dbQuery.run(
     'INSERT INTO audit_logs (action, user_id, user_name, user_role, description) VALUES (?, ?, ?, ?, ?)',
     ['LOGIN', user.id, user.name, canonicalRole, `${user.name} signed into Waffle HQ.`]
   );
@@ -79,8 +78,8 @@ router.post('/login', (req, res) => {
     branch_ownership: user.branch_ownership || null,
   };
 
-  const token = issueToken(user.id);
-  const settings = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+  const token = await issueToken(user.id);
+  const settings = await dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
 
   return res.json({
     token,
@@ -90,9 +89,9 @@ router.post('/login', (req, res) => {
 });
 
 // Get Current User Profile
-router.get('/me', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.get('/me', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ error: 'Not authenticated' });
-  const user = dbQuery.get(
+  const user = await dbQuery.get(
     `SELECT u.id, u.name, u.email, u.username, u.phone, u.role, u.status, u.branch_id, u.created_at, u.last_login,
             b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone, b.status as branch_status, b.ownership as branch_ownership
      FROM users u
@@ -101,7 +100,7 @@ router.get('/me', authenticateToken, (req: AuthenticatedRequest, res: Response) 
     [req.user.id]
   );
   if (!user) return res.status(404).json({ error: 'User not found' });
-  const settings = dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
+  const settings = await dbQuery.get('SELECT * FROM business_settings WHERE id = 1');
   return res.json({
     user: { ...user, role: normalizeRole(user.role) },
     settings,
@@ -114,7 +113,7 @@ router.post('/stream-ticket', authenticateToken, (req: AuthenticatedRequest, res
 });
 
 // Change Password (signs out every other device)
-router.post('/change-password', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/change-password', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const [currentPassword, newPassword, confirmPassword] = ['currentPassword', 'newPassword', 'confirmPassword'].map((k) =>
     String(req.body[k] ?? '')
   );
@@ -130,29 +129,26 @@ router.post('/change-password', authenticateToken, (req: AuthenticatedRequest, r
   }
   if (isBlockedPassword(newPassword)) return res.status(400).json({ error: BLOCKED_PASSWORD_MESSAGE });
 
-  const user = dbQuery.get('SELECT * FROM users WHERE id = ?', [req.user!.id]);
+  const user = await dbQuery.get('SELECT * FROM users WHERE id = ?', [req.user!.id]);
   if (!user) return res.status(404).json({ error: 'User not found' });
 
   const account = `user:${user.id}`;
   try {
-    assertMayTryPassword(req.ip, account);
-    if (!bcrypt.compareSync(currentPassword, user.password_hash)) {
-      recordWrongPassword(req.ip, account);
-      throw new HttpError(400, 'Current password is incorrect');
-    }
+    await assertMayTryPassword(req.ip, account);
+    if (!bcrypt.compareSync(currentPassword, user.password_hash)) throw new HttpError(400, 'Current password is incorrect');
   } catch (err) {
     return sendError(res, err, 'Failed to change password');
   }
-  clearWrongPasswords(req.ip, account);
+  await passwordWasRight(req.ip, account);
 
   const newHash = bcrypt.hashSync(newPassword, 10);
-  dbQuery.transaction(() => {
-    dbQuery.run('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, user.id]);
-    endSessions(user.id);
+  await dbQuery.transaction(async () => {
+    await dbQuery.run('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, user.id]);
+    await endSessions(user.id);
   });
 
   // A new token keeps this device signed in
-  return res.json({ message: 'Password updated successfully', token: issueToken(user.id) });
+  return res.json({ message: 'Password updated successfully', token: await issueToken(user.id) });
 });
 
 export default router;

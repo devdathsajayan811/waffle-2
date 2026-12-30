@@ -5,11 +5,13 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 
-import { closeDb, dbQuery, initDb } from './db.js';
+import { closeDb, initDb } from './db.js';
 import { distDir, uploadsDir } from './paths.js';
 import { authenticateToken, AuthenticatedRequest } from './middleware/auth.js';
-import { addSSEClient, closeAllStreams, removeSSEClient } from './events.js';
+import { addSSEClient, closeAllStreams, dataVersion, removeSSEClient } from './events.js';
 import { securityHeaders } from './headers.js';
+import { handleAsync } from './http.js';
+import { missingSettings, onVercel, tursoUrl } from './security.js';
 import { redeemTicket } from './session.js';
 
 import authRoutes from './routes/auth.js';
@@ -28,7 +30,7 @@ const PORT = process.env.PORT || 5000;
 
 app.disable('x-powered-by');
 // Behind a proxy every visitor seems to share one address, which would make them share the wrong-password limit too
-const proxies = Number(process.env.TRUST_PROXY || 0);
+const proxies = Number(process.env.TRUST_PROXY || (onVercel ? 1 : 0));
 if (Number.isInteger(proxies) && proxies > 0) app.set('trust proxy', proxies);
 
 app.use(securityHeaders);
@@ -51,12 +53,18 @@ function ensureDb(): Promise<void> {
 }
 
 app.use(async (_req, res, next) => {
+  const missing = missingSettings();
+  if (missing.length) {
+    const error = `Waffle HQ is not set up yet. Add these in the Vercel project's settings, then redeploy: ${missing.join(', ')}.`;
+    console.error(error);
+    return res.status(503).json({ error });
+  }
   try {
     await ensureDb();
-    next();
+    return next();
   } catch {
     // The cause is already in the server log
-    res.status(500).json({ error: 'Waffle HQ could not start properly. Please try again in a moment.' });
+    return res.status(500).json({ error: 'Waffle HQ could not start properly. Please try again in a moment.' });
   }
 });
 
@@ -66,13 +74,18 @@ app.use('/api/settings', settingsRoutes);
 app.use('/api/audit-logs', auditRoutes);
 app.use('/api/status', statusRoutes);
 
+// With an online database there can be several copies of the server, and one can't pass news to pages connected to
+// another. So pages ask /api/health whether anything changed instead of holding a stream open.
+const realtime = tursoUrl ? 'polling' : 'sse';
+
 // Waffle HQ Real-Time SSE Stream
 function useStreamTicket(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
   const token = redeemTicket(req.query.ticket);
   if (token) req.headers.authorization = `Bearer ${token}`;
   next();
 }
-app.get('/api/hq/events', useStreamTicket, authenticateToken, (req: AuthenticatedRequest, res) => {
+app.get('/api/hq/events', useStreamTicket, handleAsync(authenticateToken), (req: AuthenticatedRequest, res) => {
+  if (realtime === 'polling') return res.status(404).json({ error: 'Live streams are not available here.' });
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -93,6 +106,7 @@ app.get('/api/hq/events', useStreamTicket, authenticateToken, (req: Authenticate
     clearInterval(heartbeat);
     removeSSEClient(client);
   });
+  return undefined;
 });
 
 // Waffle HQ Core APIs
@@ -105,20 +119,21 @@ app.get('/api', (_req, res) => {
   res.json({
     status: 'ok',
     service: 'Waffle HQ API',
-    realtime: 'sse',
+    realtime,
     time: new Date().toISOString(),
   });
 });
 
 // Hosts restart the server when this fails, so it has to touch the database
-app.get('/api/health', (_req, res) => {
-  dbQuery.get('SELECT COUNT(*) FROM users');
+app.get('/api/health', handleAsync(async (_req, res) => {
+  const version = await dataVersion();
   res.json({
     status: 'ok',
-    realtime: 'sse',
+    realtime,
+    version,
     time: new Date().toISOString(),
   });
-});
+}));
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
@@ -142,7 +157,8 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   });
 });
 
-if (process.env.NODE_ENV !== 'test') {
+// Vercel calls the app itself (api/index.ts); everywhere else it has to listen
+if (process.env.NODE_ENV !== 'test' && !onVercel) {
   ensureDb()
     .then(() => {
       const server = app.listen(PORT, () => {

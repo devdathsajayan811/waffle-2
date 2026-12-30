@@ -210,7 +210,7 @@ export const api = {
   getSettings: () => request<BusinessSettings>('/settings'),
   updateSettings: (data: Partial<BusinessSettings>) =>
     request<BusinessSettings>('/settings', { method: 'PUT', body: JSON.stringify(data) }),
-  getBackups: () => request<{ count: number; last: string | null }>('/settings/backups'),
+  getBackups: () => request<{ online: boolean; count: number; last: string | null }>('/settings/backups'),
   getSystemStatus: () => request<SystemStatus>('/status'),
 
   // Legacy endpoints preserved for any unused pages

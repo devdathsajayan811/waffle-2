@@ -1,84 +1,80 @@
-import Database from 'better-sqlite3';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import bcrypt from 'bcryptjs';
 import fs from 'fs';
-import path from 'path';
-import { applyPendingRestore, backupIfDue, listBackups, scheduleBackups } from './backup.js';
 import { broadcastEvent } from './events.js';
 import { dbPath } from './paths.js';
-import { demoLoginsAllowed, hasDemoPassword, isBlockedPassword } from './security.js';
+import { demoLoginsAllowed, hasDemoPassword, isBlockedPassword, tursoUrl } from './security.js';
 
-let dbInstance: Database.Database | null = null;
-
-function database(): Database.Database {
-  if (!dbInstance) throw new Error('Database not initialized');
-  return dbInstance;
+export interface RunResult {
+  lastInsertRowid: number;
+  changes: number;
+}
+export interface Queries {
+  all(sql: string, params: any[]): Promise<any[]>;
+  get(sql: string, params: any[]): Promise<any | undefined>;
+  /** Throws if the change could not be saved, so nobody is told that a lost change worked. */
+  run(sql: string, params: any[]): Promise<RunResult>;
+  exec(sql: string): Promise<void>;
+}
+/** Where the data is kept: a file on this computer (localDb.ts) or online (tursoDb.ts). */
+export interface Driver extends Queries {
+  transaction<T>(work: (tx: Queries) => Promise<T>): Promise<T>;
+  close(): void;
 }
 
-function openDatabase(): Database.Database {
-  const exists = fs.existsSync(dbPath);
-  if (!exists) {
-    // An empty shop would hide the problem, and new orders would then pile up in the wrong file
-    if (!demoLoginsAllowed && listBackups().length > 0) {
-      throw new Error(`The database ${dbPath} is missing, but there are backups. Run "npm run restore -- latest", then start again.`);
-    }
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    console.log(`Creating a new database at ${dbPath}`);
-  }
-  let db: Database.Database | undefined;
-  try {
-    db = new Database(dbPath, { timeout: 5000 });
-    // Every finished change is on the disk before the person is told it worked, even if the power fails
-    db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = FULL');
-    // Off while old tables are rebuilt; initDb() turns it on
-    db.pragma('foreign_keys = OFF');
-    const check = db.pragma('quick_check', { simple: true });
-    if (check !== 'ok') throw new Error(String(check));
-    return db;
-  } catch (err) {
-    db?.close();
-    throw new Error(
-      `Could not open the database ${dbPath} (${err instanceof Error ? err.message : err}). Nothing was changed. If it is damaged, run "npm run restore -- latest", then start again.`
-    );
-  }
+let driver: Driver | null = null;
+/** Set while the code running is inside a transaction, so its queries join that transaction and nobody else's do. */
+const openTransaction = new AsyncLocalStorage<Queries>();
+
+function target(): Queries {
+  const found = openTransaction.getStore() ?? driver;
+  if (!found) throw new Error('Database not initialized');
+  return found;
 }
 
 export function closeDb() {
-  dbInstance?.close();
-  dbInstance = null;
+  driver?.close();
+  driver = null;
 }
 
 /** SQLite has no true/false or undefined. */
 const toSql = (params: any[]) => params.map((p) => (p === undefined ? null : typeof p === 'boolean' ? Number(p) : p));
 
 export const dbQuery = {
-  all(sql: string, params: any[] = []): any[] {
-    return database().prepare(sql).all(...toSql(params));
-  },
+  all: (sql: string, params: any[] = []) => target().all(sql, toSql(params)),
+  get: (sql: string, params: any[] = []) => target().get(sql, toSql(params)),
+  run: (sql: string, params: any[] = []) => target().run(sql, toSql(params)),
+  exec: (sql: string) => target().exec(sql),
 
-  get(sql: string, params: any[] = []): any | undefined {
-    return database().prepare(sql).get(...toSql(params));
-  },
-
-  /** Throws if the change could not be saved, so nobody is told that a lost change worked. */
-  run(sql: string, params: any[] = []): { lastInsertRowid: number; changes: number } {
-    const result = database().prepare(sql).run(...toSql(params));
-    return { lastInsertRowid: Number(result.lastInsertRowid), changes: result.changes };
-  },
-
-  /** All of it happens or none of it does. A transaction inside another joins the outer one. */
-  transaction<T>(fn: () => T): T {
-    const db = database();
-    return db.inTransaction ? fn() : db.transaction(fn).immediate();
+  /**
+   * All of it happens or none of it does. A transaction inside another joins the outer one. Await everything inside,
+   * and keep it quick: the online database gives up on a transaction after 5 seconds.
+   */
+  transaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (openTransaction.getStore()) return fn();
+    if (!driver) throw new Error('Database not initialized');
+    return driver.transaction((tx) => openTransaction.run(tx, fn));
   },
 };
 
-function migrateUsersTableIfNeeded(sqlite: Database.Database) {
-  const tableInfo = dbQuery.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`);
+/** Fills in `items` (or another list) on each row with one query, however many rows there are. */
+export async function attachRows(rows: any[], key: string, table: 'hq_order_items' | 'hq_order_status_history') {
+  if (rows.length === 0) return [];
+  const found = await dbQuery.all(
+    `SELECT * FROM ${table} WHERE order_id IN (SELECT value FROM json_each(?)) ORDER BY id ASC`,
+    [JSON.stringify(rows.map((r) => r.id))]
+  );
+  const byOrder = new Map<number, any[]>(rows.map((r) => [r.id, []]));
+  for (const row of found) byOrder.get(row.order_id)!.push(row);
+  return rows.map((r) => ({ ...r, [key]: byOrder.get(r.id)! }));
+}
+
+async function migrateUsersTableIfNeeded() {
+  const tableInfo = await dbQuery.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`);
   if (tableInfo && typeof tableInfo.sql === 'string' && !tableInfo.sql.includes('branch_id')) {
     console.log('Migrating users table to support 2-role Waffle HQ accounts (ADMIN, BRANCH)...');
-    const existingUsers = dbQuery.all('SELECT * FROM users');
-    sqlite.exec(`
+    const existingUsers = await dbQuery.all('SELECT * FROM users');
+    await dbQuery.exec(`
       DROP TABLE IF EXISTS users_new;
       CREATE TABLE users_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,7 +94,7 @@ function migrateUsersTableIfNeeded(sqlite: Database.Database) {
 
     for (const u of existingUsers) {
       const nextRole = u.role === 'ADMIN' || u.role === 'SUPER_ADMIN' ? 'ADMIN' : 'BRANCH';
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO users_new (id, name, email, username, phone, password_hash, role, status, assigned_cart_id, branch_id, created_at, last_login)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -118,7 +114,7 @@ function migrateUsersTableIfNeeded(sqlite: Database.Database) {
       );
     }
 
-    sqlite.exec(`
+    await dbQuery.exec(`
       DROP TABLE users;
       ALTER TABLE users_new RENAME TO users;
     `);
@@ -126,14 +122,66 @@ function migrateUsersTableIfNeeded(sqlite: Database.Database) {
 }
 
 export async function initDb() {
+  if (tursoUrl) return initOnline(tursoUrl);
+
   console.log('Initializing Waffle HQ Database Schema...');
+  // Loaded only here: they need a compiled part and a disk, and an online host has no use for either
+  const { applyPendingRestore, backupIfDue, scheduleBackups } = await import('./backup.js');
+  const { openLocal } = await import('./localDb.js');
   applyPendingRestore();
   // Before anything below changes it. A failed backup must not keep the shop closed.
   let backupError: unknown;
   if (fs.existsSync(dbPath)) await backupIfDue().catch((err) => (backupError = err));
-  const sqlite = (dbInstance ??= openDatabase());
+  driver ??= openLocal();
 
-  sqlite.exec(`
+  await createSchema();
+  await dbQuery.transaction(async () => {
+    // Sample branches, stock and orders are for development only
+    if (demoLoginsAllowed) {
+      await seedData();
+      await seedHqData();
+    } else {
+      await createLiveBasics();
+    }
+    await tidyAccounts();
+  });
+  await dbQuery.exec('PRAGMA foreign_keys = ON');
+
+  if (backupError) await reportBackupFailure(backupError);
+  else await backupIfDue().catch(reportBackupFailure); // a brand-new database has none yet
+  scheduleBackups(reportBackupFailure);
+}
+
+/** Raise this whenever createSchema() changes, or an online database will not get the change. */
+const SCHEMA_VERSION = 1;
+
+/** Serverless hosts start new copies of the server all day, so this does nothing slow once the database is ready. */
+async function initOnline(url: string) {
+  if (!driver) {
+    const { openTurso } = await import('./tursoDb.js');
+    driver = openTurso(url, process.env.TURSO_AUTH_TOKEN);
+  }
+  await dbQuery.exec('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)');
+  const isReady = async () => {
+    const meta = Object.fromEntries((await dbQuery.all('SELECT key, value FROM app_meta')).map((r) => [r.key, r.value]));
+    return meta.schema_version === SCHEMA_VERSION && meta.admin_ready === 1;
+  };
+  if (await isReady()) return;
+
+  // Several copies can start at once; only the first finds work to do
+  await dbQuery.transaction(async () => {
+    if (await isReady()) return;
+    console.log('Preparing the online database...');
+    await createSchema();
+    await createLiveBasics();
+    const adminReady = await tidyAccounts();
+    await dbQuery.run(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('schema_version', ?), ('admin_ready', ?)`, [SCHEMA_VERSION, adminReady]);
+  });
+}
+
+/** Creates whatever is missing. Safe to repeat. */
+async function createSchema() {
+  await dbQuery.exec(`
     -- Users Table (Role A: ADMIN, Role B: BRANCH)
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,13 +199,13 @@ export async function initDb() {
     );
   `);
 
-  migrateUsersTableIfNeeded(sqlite);
+  await migrateUsersTableIfNeeded();
   // Raising an account's token_version cancels every login token it was given before
-  if (!dbQuery.all(`PRAGMA table_info(users)`).some((c) => c.name === 'token_version')) {
-    sqlite.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`);
+  if (!(await dbQuery.all(`PRAGMA table_info(users)`)).some((c) => c.name === 'token_version')) {
+    await dbQuery.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`);
   }
 
-  sqlite.exec(`
+  await dbQuery.exec(`
     -- Legacy & POS Tables (Preserved)
     CREATE TABLE IF NOT EXISTS categories (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -704,54 +752,54 @@ export async function initDb() {
     );
   `);
 
-  addSellingColumns();
+  await dbQuery.exec(`
+    -- Wrong passwords, counted here because an online host runs several copies of the server (see loginLimit.ts)
+    CREATE TABLE IF NOT EXISTS login_failures (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL
+    );
+    -- Single numbers the server keeps for itself. data_version goes up with every change (see events.ts)
+    CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+    INSERT OR IGNORE INTO app_meta (key, value) VALUES ('data_version', 0);
+  `);
 
-  dbQuery.transaction(() => {
-    // Sample branches, stock and orders are for development only
-    if (demoLoginsAllowed) {
-      seedData();
-      seedHqData();
-    } else {
-      createLiveBasics();
-    }
-    // The sample GSTIN isn't this shop's, so it must never reach a bill
-    dbQuery.run(`UPDATE business_settings SET gstin = '' WHERE gstin = '27AABCT3518Q1ZB'`);
-    retireLegacyAccounts();
-    replaceDemoAdminPassword();
-  });
-  sqlite.pragma('foreign_keys = ON');
+  await addSellingColumns();
+}
 
-  if (backupError) reportBackupFailure(backupError);
-  else await backupIfDue().catch(reportBackupFailure); // a brand-new database has none yet
-  scheduleBackups(reportBackupFailure);
+/** Returns true once the admin has a password that works on a live site. */
+async function tidyAccounts(): Promise<boolean> {
+  // The sample GSTIN isn't this shop's, so it must never reach a bill
+  await dbQuery.run(`UPDATE business_settings SET gstin = '' WHERE gstin = '27AABCT3518Q1ZB'`);
+  await retireLegacyAccounts();
+  return replaceDemoAdminPassword();
 }
 
 /** Backups that stop working must not go unnoticed until one is needed. */
-function reportBackupFailure(err: unknown) {
+async function reportBackupFailure(err: unknown) {
   console.error('BACKUP FAILED:', err);
-  if (dbQuery.get(`SELECT id FROM hq_notifications WHERE type = 'BACKUP_FAILED' AND is_read = 0`)) return;
-  dbQuery.run(
+  if (await dbQuery.get(`SELECT id FROM hq_notifications WHERE type = 'BACKUP_FAILED' AND is_read = 0`)) return;
+  await dbQuery.run(
     `INSERT INTO hq_notifications (recipient_role, type, title, message)
      VALUES ('ADMIN', 'BACKUP_FAILED', 'Daily backup failed', 'Orders still work, but today''s data has no backup. Check the server log and disk space.')`
   );
-  broadcastEvent('notification:created', {}, { role: 'ADMIN' });
+  await broadcastEvent('notification:created', {}, { role: 'ADMIN' });
 }
 
 /** Prices, tax and customer details came after the first databases were made. Money is in paise. */
-function addSellingColumns() {
-  const add = (table: string, columns: Record<string, string>) => {
-    const existing = new Set(dbQuery.all(`PRAGMA table_info(${table})`).map((c) => c.name));
-    for (const [name, type] of Object.entries(columns)) {
-      if (!existing.has(name)) database().exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
-    }
+async function addSellingColumns() {
+  const add = async (table: string, columns: Record<string, string>) => {
+    const existing = new Set((await dbQuery.all(`PRAGMA table_info(${table})`)).map((c) => c.name));
+    const missing = Object.entries(columns).filter(([name]) => !existing.has(name));
+    if (missing.length) await dbQuery.exec(missing.map(([name, type]) => `ALTER TABLE ${table} ADD COLUMN ${name} ${type};`).join('\n'));
   };
   const amounts = { cgst_paise: 'INTEGER', sgst_paise: 'INTEGER', igst_paise: 'INTEGER', taxable_paise: 'INTEGER', total_paise: 'INTEGER' };
 
-  dbQuery.transaction(() => {
+  await dbQuery.transaction(async () => {
     // NULL means "not decided yet", which is different from 0%
-    add('hq_materials', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: "TEXT NOT NULL DEFAULT ''" });
+    await add('hq_materials', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: "TEXT NOT NULL DEFAULT ''" });
     // Existing branches stay as they were: the shop's own carts, which are not charged
-    add('hq_branches', {
+    await add('hq_branches', {
       ownership: "TEXT NOT NULL DEFAULT 'OWN' CHECK(ownership IN ('OWN', 'CUSTOMER'))",
       legal_name: "TEXT NOT NULL DEFAULT ''",
       gstin: "TEXT NOT NULL DEFAULT ''",
@@ -759,13 +807,13 @@ function addSellingColumns() {
       billing_address: "TEXT NOT NULL DEFAULT ''",
       whatsapp: "TEXT NOT NULL DEFAULT ''",
     });
-    add('business_settings', {
+    await add('business_settings', {
       gst_status: "TEXT NOT NULL DEFAULT 'UNCONFIRMED'",
       state_code: "TEXT NOT NULL DEFAULT ''",
       price_includes_gst: 'INTEGER NOT NULL DEFAULT 0',
     });
     // Copied onto each order, so later changes to prices or settings never alter it
-    add('hq_orders', {
+    await add('hq_orders', {
       charge_type: "TEXT NOT NULL DEFAULT 'TRANSFER' CHECK(charge_type IN ('TRANSFER', 'SALE'))",
       gst_status: 'TEXT',
       price_includes_gst: 'INTEGER',
@@ -773,7 +821,7 @@ function addSellingColumns() {
       place_state: 'TEXT',
       ...amounts,
     });
-    add('hq_order_items', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: 'TEXT', ...amounts });
+    await add('hq_order_items', { price_paise: 'INTEGER', gst_rate: 'REAL', hsn_code: 'TEXT', ...amounts });
   });
 }
 
@@ -781,8 +829,8 @@ function addSellingColumns() {
  * The old point-of-sale demo logins don't belong to a cart. One of them ("staff") was linked to WW-001 as a
  * second login, which broke signing in as WW-001, listed that branch twice and sent password resets to the wrong account.
  */
-function retireLegacyAccounts() {
-  dbQuery.run(
+async function retireLegacyAccounts() {
+  await dbQuery.run(
     `UPDATE users SET status = 'DISABLED', branch_id = NULL
      WHERE role != 'ADMIN' AND email IN ('staff@wafflewisk.com', 'rahul@wafflewisk.com', 'warehouse@waffleandwhisk.com', 'manager@waffleandwhisk.com')`
   );
@@ -792,41 +840,42 @@ function retireLegacyAccounts() {
  * First sign-in on a live site: ADMIN_PASSWORD replaces the demo password. Once the admin has a password of their
  * own it is left alone, so the variable can't undo a later change.
  */
-function replaceDemoAdminPassword() {
-  if (demoLoginsAllowed) return;
-  const admins = dbQuery
-    .all(`SELECT id, password_hash FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN') AND status = 'ACTIVE'`)
+async function replaceDemoAdminPassword(): Promise<boolean> {
+  if (demoLoginsAllowed) return true;
+  const admins = (await dbQuery
+    .all(`SELECT id, password_hash FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN') AND status = 'ACTIVE'`))
     .filter((u) => hasDemoPassword(u.password_hash));
-  if (admins.length === 0) return;
+  if (admins.length === 0) return true;
 
   const password = process.env.ADMIN_PASSWORD || '';
   if (password.length < 8 || isBlockedPassword(password)) {
     console.warn('The admin cannot sign in yet: set ADMIN_PASSWORD (at least 8 characters, not a demo password) and restart.');
-    return;
+    return false;
   }
   const hash = bcrypt.hashSync(password, 10);
   for (const a of admins) {
-    dbQuery.run('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', [hash, a.id]);
+    await dbQuery.run('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', [hash, a.id]);
   }
+  return true;
 }
 
 /** A new live site starts empty: one admin, and business details for them to fill in. Existing data is left alone. */
-function createLiveBasics() {
-  if (!dbQuery.get(`SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN')`)) {
+async function createLiveBasics() {
+  if (!await dbQuery.get(`SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN')`)) {
     // The demo password can't be used on a live site; replaceDemoAdminPassword() swaps it for ADMIN_PASSWORD
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES ('Main Admin', 'admin', 'admin', '', ?, 'ADMIN', 'ACTIVE')`,
       [bcrypt.hashSync('admin123', 10)]
     );
   }
-  dbQuery.run(
+  await dbQuery.run(
     `INSERT OR IGNORE INTO business_settings (id, business_name, logo_url, address, phone, email, gstin)
      VALUES (1, 'Waffle & Whisk', '/waffle_logo.png', '', '', '', '')`
   );
 }
 
-function seedData() {
-  const userRes = dbQuery.get('SELECT count(*) as count FROM users');
+async function seedData() {
+  const userRes = await dbQuery.get('SELECT count(*) as count FROM users');
   const userCount = userRes ? Number(userRes.count) : 0;
 
   if (userCount === 0) {
@@ -834,104 +883,104 @@ function seedData() {
     const adminPasswordHash = bcrypt.hashSync('admin123', 10);
     const staffPasswordHash = bcrypt.hashSync('staff123', 10);
 
-    const adminRes = dbQuery.run(
+    const adminRes = await dbQuery.run(
       `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Aarav Mehta', 'admin@wafflewisk.com', 'admin', '+91 98765 00001', adminPasswordHash, 'SUPER_ADMIN', 'ACTIVE']
     );
     const adminId = adminRes.lastInsertRowid;
 
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Priya Sharma', 'staff@wafflewisk.com', 'staff', '+91 98765 00002', staffPasswordHash, 'CART_EMPLOYEE', 'ACTIVE']
     );
 
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Rahul Verma', 'rahul@wafflewisk.com', 'rahul', '+91 98765 00003', staffPasswordHash, 'CART_EMPLOYEE', 'ACTIVE']
     );
 
-    dbQuery.run(`
+    await dbQuery.run(`
       INSERT OR REPLACE INTO business_settings (id, business_name, logo_url, address, phone, email, gstin, currency_symbol, receipt_footer, default_gst_percent, low_stock_threshold_default)
       VALUES (1, 'Waffle & Whisk', '/waffle_logo.png', 'Central Kitchen, Food Street Hub, City Center', '+91 98765 43210', 'ops@waffleandwhisk.com', '27AABCT3518Q1ZB', '₹', 'Freshly baked, always stocked. Waffle & Whisk!', 5.0, 5)
     `);
 
-    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Classic Waffles', 'classic-waffles', 1]);
-    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Chocolate Waffles', 'chocolate-waffles', 2]);
-    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Fruit Waffles', 'fruit-waffles', 3]);
-    dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Drinks', 'drinks', 4]);
+    await dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Classic Waffles', 'classic-waffles', 1]);
+    await dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Chocolate Waffles', 'chocolate-waffles', 2]);
+    await dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Fruit Waffles', 'fruit-waffles', 3]);
+    await dbQuery.run('INSERT INTO categories (name, slug, display_order) VALUES (?, ?, ?)', ['Drinks', 'drinks', 4]);
 
     const sqlProd = `INSERT INTO products (sku, name, category_id, description, image_url, price, discount_price, tax_percent, stock_quantity, low_stock_threshold, unit, availability) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-    dbQuery.run(sqlProd, ['WFL-001', 'Classic Belgian Waffle', 1, 'Golden crispy waffle dusted with icing sugar and butter.', '/illustrations/golden-waffle.jpg', 99, null, 5.0, 45, 5, 'plate', 'AVAILABLE']);
-    dbQuery.run(sqlProd, ['WFL-002', 'Double Chocolate Waffle', 2, 'Rich chocolate waffle loaded with dark & milk chocolate drizzle.', '/illustrations/waffle-chocolate.jpg', 129, 119, 5.0, 30, 5, 'plate', 'AVAILABLE']);
-    dbQuery.run(sqlProd, ['WFL-003', 'Strawberry Delight Waffle', 3, 'Fresh strawberry slices on vanilla waffle with strawberry glaze.', '/illustrations/strawberry-topping.jpg', 149, null, 5.0, 12, 5, 'plate', 'AVAILABLE']);
+    await dbQuery.run(sqlProd, ['WFL-001', 'Classic Belgian Waffle', 1, 'Golden crispy waffle dusted with icing sugar and butter.', '/illustrations/golden-waffle.jpg', 99, null, 5.0, 45, 5, 'plate', 'AVAILABLE']);
+    await dbQuery.run(sqlProd, ['WFL-002', 'Double Chocolate Waffle', 2, 'Rich chocolate waffle loaded with dark & milk chocolate drizzle.', '/illustrations/waffle-chocolate.jpg', 129, 119, 5.0, 30, 5, 'plate', 'AVAILABLE']);
+    await dbQuery.run(sqlProd, ['WFL-003', 'Strawberry Delight Waffle', 3, 'Fresh strawberry slices on vanilla waffle with strawberry glaze.', '/illustrations/strawberry-topping.jpg', 149, null, 5.0, 12, 5, 'plate', 'AVAILABLE']);
 
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO audit_logs (action, user_id, user_name, user_role, description) VALUES (?, ?, ?, ?, ?)`,
       ['SYSTEM_INIT', adminId, 'Aarav Mehta', 'SUPER_ADMIN', 'Initialized Waffle & Whisk operations system.']
     );
   }
 
   // Ensure business_settings displays clean Waffle & Whisk identity & valid logo path
-  dbQuery.run(
+  await dbQuery.run(
     `UPDATE business_settings SET business_name = 'Waffle & Whisk', logo_url = '/waffle_logo.png' WHERE id = 1 AND (business_name = 'Waffle Wisk Cart' OR logo_url = '')`
   );
 
   // Ensure Warehouse Manager & Cart Manager demo accounts exist
   const whHash = bcrypt.hashSync('warehouse123', 10);
   const cmHash = bcrypt.hashSync('manager123', 10);
-  if (!dbQuery.get('SELECT id FROM users WHERE username = ?', ['warehouse'])) {
-    dbQuery.run(
+  if (!await dbQuery.get('SELECT id FROM users WHERE username = ?', ['warehouse'])) {
+    await dbQuery.run(
       `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Kabir Nair', 'warehouse@waffleandwhisk.com', 'warehouse', '+91 98765 00004', whHash, 'WAREHOUSE_MANAGER', 'ACTIVE']
     );
   }
-  if (!dbQuery.get('SELECT id FROM users WHERE username = ?', ['manager'])) {
-    dbQuery.run(
+  if (!await dbQuery.get('SELECT id FROM users WHERE username = ?', ['manager'])) {
+    await dbQuery.run(
       `INSERT INTO users (name, email, username, phone, password_hash, role, status) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Meera Joshi', 'manager@waffleandwhisk.com', 'manager', '+91 98765 00005', cmHash, 'CART_MANAGER', 'ACTIVE']
     );
   }
 
   // Seed Operations Data (Locations, Suppliers, Ingredients, Batches, Transfers, Requests, Recipes, Wastage)
-  const locCount = Number(dbQuery.get('SELECT count(*) as count FROM stock_locations')?.count || 0);
+  const locCount = Number((await dbQuery.get('SELECT count(*) as count FROM stock_locations'))?.count || 0);
   if (locCount === 0) {
     console.log('Seeding Waffle & Whisk operations data...');
-    const adminUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['admin']) || { id: 1, name: 'Aarav Mehta' };
-    const whUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['warehouse']) || adminUser;
-    const cmUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['manager']) || adminUser;
-    const staffUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['staff']) || adminUser;
-    const rahulUser = dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['rahul']) || staffUser;
+    const adminUser = await dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['admin']) || { id: 1, name: 'Aarav Mehta' };
+    const whUser = await dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['warehouse']) || adminUser;
+    const cmUser = await dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['manager']) || adminUser;
+    const staffUser = await dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['staff']) || adminUser;
+    const rahulUser = await dbQuery.get('SELECT id, name FROM users WHERE username = ?', ['rahul']) || staffUser;
 
     // 1. Locations: 1 Central Stockroom + 4 Physical Carts
-    const whRes = dbQuery.run(
+    const whRes = await dbQuery.run(
       `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
        VALUES (?, ?, 'WAREHOUSE', ?, ?, ?, ?, 'ACTIVE')`,
       ['WH-CENTRAL', 'Central Ingredient Stockroom', 'Industrial Hub, Sector 4', whUser.id, whUser.name, 'Kabir Nair, Dispatch Team']
     );
     const whId = whRes.lastInsertRowid;
 
-    const c1Res = dbQuery.run(
+    const c1Res = await dbQuery.run(
       `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
        VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
       ['WW-CART-01', 'Food Street Kiosk #1', 'Stall #14, Food Street', cmUser.id, cmUser.name, 'Priya Sharma, Meera Joshi']
     );
     const c1Id = c1Res.lastInsertRowid;
 
-    const c2Res = dbQuery.run(
+    const c2Res = await dbQuery.run(
       `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
        VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
       ['WW-CART-02', 'Riverside Express Cart #2', 'Promenade Deck B', cmUser.id, cmUser.name, 'Rahul Verma']
     );
     const c2Id = c2Res.lastInsertRowid;
 
-    const c3Res = dbQuery.run(
+    const c3Res = await dbQuery.run(
       `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
        VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
       ['WW-CART-03', 'Campus Plaza Cart #3', 'University South Gate', cmUser.id, cmUser.name, 'Priya Sharma']
     );
     const c3Id = c3Res.lastInsertRowid;
 
-    const c4Res = dbQuery.run(
+    const c4Res = await dbQuery.run(
       `INSERT INTO stock_locations (code, name, type, location_area, manager_id, manager_name, assigned_staff, operational_status)
        VALUES (?, ?, 'CART', ?, ?, ?, ?, 'ACTIVE')`,
       ['WW-CART-04', 'Mall Atrium Cart #4', 'Orion Galleria Ground', cmUser.id, cmUser.name, 'Rahul Verma']
@@ -939,29 +988,29 @@ function seedData() {
     const c4Id = c4Res.lastInsertRowid;
 
     // Assign cart IDs to cart manager & staff
-    dbQuery.run('UPDATE users SET assigned_cart_id = ? WHERE id IN (?, ?)', [c1Id, cmUser.id, staffUser.id]);
-    dbQuery.run('UPDATE users SET assigned_cart_id = ? WHERE id = ?', [c2Id, rahulUser.id]);
+    await dbQuery.run('UPDATE users SET assigned_cart_id = ? WHERE id IN (?, ?)', [c1Id, cmUser.id, staffUser.id]);
+    await dbQuery.run('UPDATE users SET assigned_cart_id = ? WHERE id = ?', [c2Id, rahulUser.id]);
 
     // 2. Suppliers
-    const s1 = dbQuery.run(
+    const s1 = (await dbQuery.run(
       `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Golden Bake Supplies', 'Rohan Kulkarni', '+91 98201 11223', 'orders@goldenbake.in', 'Waffle Premix, Refined Flour, Sugar', 2, 'Reliable bulk dry goods vendor, morning deliveries before 9 AM.']
-    ).lastInsertRowid;
+    )).lastInsertRowid;
 
-    const s2 = dbQuery.run(
+    const s2 = (await dbQuery.run(
       `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['Dairy Fresh India', 'Anjali Menon', '+91 98201 44556', 'dispatch@dairyfresh.in', 'Fresh Whole Milk, Unsalted Butter, Vanilla Ice Cream, Eggs', 1, 'Chilled van delivery daily at 7:00 AM.']
-    ).lastInsertRowid;
+    )).lastInsertRowid;
 
-    const s3 = dbQuery.run(
+    const s3 = (await dbQuery.run(
       `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['ChocoCraft Artisanal', 'Siddharth Rao', '+91 98201 77889', 'supply@chococraft.co', 'Dark Chocolate Sauce, Strawberry Topping, Maple Syrup', 3, 'Minimum order 10 bottles per SKU.']
-    ).lastInsertRowid;
+    )).lastInsertRowid;
 
-    const s4 = dbQuery.run(
+    const s4 = (await dbQuery.run(
       `INSERT INTO suppliers (name, contact_person, phone, email, materials_supplied, lead_time_days, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ['EcoPack Solutions', 'Neha Desai', '+91 98201 99001', 'hello@ecopack.in', 'Waffle Clamshell Boxes, Paper Cups, Wooden Cutlery, Napkins', 2, '100% compostable food-grade packaging.']
-    ).lastInsertRowid;
+    )).lastInsertRowid;
 
     // 3. Raw Materials / Ingredients (covering all 10 categories)
     const ingList = [
@@ -985,7 +1034,7 @@ function seedData() {
     const ingIds: Record<string, number> = {};
 
     for (const item of ingList) {
-      const res = dbQuery.run(
+      const res = await dbQuery.run(
         `INSERT INTO ingredients (sku, name, category, unit, base_unit, conversion_factor, pack_size, pack_label, min_stock_warehouse, min_stock_cart, cost_per_unit, illustration_key, storage_notes, supplier_id, supplier_name)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [item.sku, item.name, item.cat, item.unit, item.base, item.factor, item.pack, item.packLabel, item.whMin, item.cartMin, item.cost, item.ill, item.notes, item.supId, item.supName]
@@ -994,16 +1043,16 @@ function seedData() {
       ingIds[item.sku] = ingId;
 
       // Location inventory for warehouse and 4 carts
-      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [whId, ingId, item.whQty, item.whMin]);
-      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c1Id, ingId, item.c1, item.cartMin]);
-      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c2Id, ingId, item.c2, item.cartMin]);
-      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c3Id, ingId, item.c3, item.cartMin]);
-      dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c4Id, ingId, item.c4, item.cartMin]);
+      await dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [whId, ingId, item.whQty, item.whMin]);
+      await dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c1Id, ingId, item.c1, item.cartMin]);
+      await dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c2Id, ingId, item.c2, item.cartMin]);
+      await dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c3Id, ingId, item.c3, item.cartMin]);
+      await dbQuery.run(`INSERT INTO location_inventory (location_id, ingredient_id, quantity, reserved_quantity, min_stock) VALUES (?, ?, ?, 0, ?)`, [c4Id, ingId, item.c4, item.cartMin]);
 
       // Batch record
       const expStr = item.expDays !== null ? new Date(today.getTime() + item.expDays * 86400000).toISOString().slice(0, 10) : null;
       const batchNo = `BCH-${item.sku.slice(-2)}-2612`;
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO ingredient_batches (ingredient_id, location_id, batch_number, quantity, remaining_quantity, unit_cost, expiry_date, supplier_id, notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [ingId, whId, batchNo, item.whQty, item.whQty, item.cost, expStr, item.supId, 'Primary stockroom lot']
@@ -1011,84 +1060,84 @@ function seedData() {
     }
 
     // Reserve 2 L of Dark Chocolate Sauce in WH for an approved transfer (demo!)
-    dbQuery.run(`UPDATE location_inventory SET reserved_quantity = 2 WHERE location_id = ? AND ingredient_id = ?`, [whId, ingIds['WW-ING-06']]);
+    await dbQuery.run(`UPDATE location_inventory SET reserved_quantity = 2 WHERE location_id = ? AND ingredient_id = ?`, [whId, ingIds['WW-ING-06']]);
 
     // 4. Seed Stock Requests
-    const trRes = dbQuery.run(
+    const trRes = await dbQuery.run(
       `INSERT INTO stock_transfers (transfer_number, from_location_id, to_location_id, request_id, status, notes, created_by, created_by_name, approved_by, approved_by_name)
        VALUES (?, ?, ?, ?, 'Approved', ?, ?, ?, ?, ?)`,
       ['TRF-2601', whId, c3Id, 1, 'Urgent replenishment for Campus Plaza Cart #3', whUser.id, whUser.name, whUser.id, whUser.name]
     );
     const tr1Id = trRes.lastInsertRowid;
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit, notes) VALUES (?, ?, ?, ?, ?)`,
       [tr1Id, ingIds['WW-ING-06'], 2, 'L', 'Dark chocolate sauce out of stock at Cart #3']
     );
 
-    const req1Res = dbQuery.run(
+    const req1Res = await dbQuery.run(
       `INSERT INTO stock_requests (request_number, cart_location_id, requested_by, requested_by_name, urgency, status, notes, reviewed_by, reviewed_by_name, transfer_id)
        VALUES (?, ?, ?, ?, 'Urgent', 'Approved', ?, ?, ?, ?)`,
       ['REQ-401', c3Id, staffUser.id, staffUser.name, 'Completely out of dark chocolate sauce before evening rush', whUser.id, whUser.name, tr1Id]
     );
-    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 2, 'L')`, [req1Res.lastInsertRowid, ingIds['WW-ING-06']]);
-    dbQuery.run(`UPDATE stock_transfers SET request_id = ? WHERE id = ?`, [req1Res.lastInsertRowid, tr1Id]);
+    await dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 2, 'L')`, [req1Res.lastInsertRowid, ingIds['WW-ING-06']]);
+    await dbQuery.run(`UPDATE stock_transfers SET request_id = ? WHERE id = ?`, [req1Res.lastInsertRowid, tr1Id]);
 
-    const req2Res = dbQuery.run(
+    const req2Res = await dbQuery.run(
       `INSERT INTO stock_requests (request_number, cart_location_id, requested_by, requested_by_name, urgency, status, notes)
        VALUES (?, ?, ?, ?, 'High', 'Pending', ?)`,
       ['REQ-402', c2Id, rahulUser.id, rahulUser.name, 'Weekend crowd expected at Riverside Promenade']
     );
-    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 5, 0, 'kg')`, [req2Res.lastInsertRowid, ingIds['WW-ING-01']]);
-    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 3, 0, 'L')`, [req2Res.lastInsertRowid, ingIds['WW-ING-03']]);
-    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 4, 0, 'packs')`, [req2Res.lastInsertRowid, ingIds['WW-ING-11']]);
+    await dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 5, 0, 'kg')`, [req2Res.lastInsertRowid, ingIds['WW-ING-01']]);
+    await dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 3, 0, 'L')`, [req2Res.lastInsertRowid, ingIds['WW-ING-03']]);
+    await dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 4, 0, 'packs')`, [req2Res.lastInsertRowid, ingIds['WW-ING-11']]);
 
-    const req3Res = dbQuery.run(
+    const req3Res = await dbQuery.run(
       `INSERT INTO stock_requests (request_number, cart_location_id, requested_by, requested_by_name, urgency, status, notes)
        VALUES (?, ?, ?, ?, 'Normal', 'Pending', ?)`,
       ['REQ-403', c1Id, cmUser.id, cmUser.name, 'Regular mid-week fruit compote & butter top-up']
     );
-    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 0, 'kg')`, [req3Res.lastInsertRowid, ingIds['WW-ING-07']]);
-    dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 0, 'kg')`, [req3Res.lastInsertRowid, ingIds['WW-ING-04']]);
+    await dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 0, 'kg')`, [req3Res.lastInsertRowid, ingIds['WW-ING-07']]);
+    await dbQuery.run(`INSERT INTO stock_request_items (request_id, ingredient_id, requested_qty, approved_qty, unit) VALUES (?, ?, 2, 0, 'kg')`, [req3Res.lastInsertRowid, ingIds['WW-ING-04']]);
 
     // Also add a completed transfer
-    const tr2Res = dbQuery.run(
+    const tr2Res = await dbQuery.run(
       `INSERT INTO stock_transfers (transfer_number, from_location_id, to_location_id, status, notes, created_by, created_by_name, approved_by, approved_by_name, dispatched_at, received_by, received_by_name, received_at)
        VALUES (?, ?, ?, 'Received', ?, ?, ?, ?, ?, datetime('now', '-1 day'), ?, ?, datetime('now', '-22 hours'))`,
       ['TRF-2600', whId, c4Id, 'Morning dispatch to Mall Atrium Cart #4', whUser.id, whUser.name, whUser.id, whUser.name, rahulUser.id, rahulUser.name]
     );
-    dbQuery.run(`INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit) VALUES (?, ?, 4, 'kg')`, [tr2Res.lastInsertRowid, ingIds['WW-ING-01']]);
-    dbQuery.run(`INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit) VALUES (?, ?, 4, 'L')`, [tr2Res.lastInsertRowid, ingIds['WW-ING-03']]);
+    await dbQuery.run(`INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit) VALUES (?, ?, 4, 'kg')`, [tr2Res.lastInsertRowid, ingIds['WW-ING-01']]);
+    await dbQuery.run(`INSERT INTO stock_transfer_items (transfer_id, ingredient_id, quantity, unit) VALUES (?, ?, 4, 'L')`, [tr2Res.lastInsertRowid, ingIds['WW-ING-03']]);
 
     // 5. Seed Recipes (with g/ml/unit -> converts automatically to kg/L/packs!)
-    const r1 = dbQuery.run(
+    const r1 = (await dbQuery.run(
       `INSERT INTO recipes (menu_item_name, sku, category, selling_price, description, illustration_key) VALUES (?, ?, ?, ?, ?, ?)`,
       ['Classic Belgian Waffle', 'RCP-BELGIAN', 'Classic Waffles', 119, 'Crispy golden waffle brushed with cultured butter and maple drizzle.', 'golden-waffle']
-    ).lastInsertRowid;
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r1, ingIds['WW-ING-01']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 60, 'ml')`, [r1, ingIds['WW-ING-03']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 15, 'g')`, [r1, ingIds['WW-ING-04']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 20, 'ml')`, [r1, ingIds['WW-ING-08']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r1, ingIds['WW-ING-11']]);
+    )).lastInsertRowid;
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r1, ingIds['WW-ING-01']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 60, 'ml')`, [r1, ingIds['WW-ING-03']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 15, 'g')`, [r1, ingIds['WW-ING-04']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 20, 'ml')`, [r1, ingIds['WW-ING-08']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r1, ingIds['WW-ING-11']]);
 
-    const r2 = dbQuery.run(
+    const r2 = (await dbQuery.run(
       `INSERT INTO recipes (menu_item_name, sku, category, selling_price, description, illustration_key) VALUES (?, ?, ?, ?, ?, ?)`,
       ['Chocolate Overload Waffle', 'RCP-CHOCO', 'Chocolate Waffles', 149, 'Warm Belgian waffle generously drizzled with dark chocolate sauce.', 'waffle-chocolate']
-    ).lastInsertRowid;
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r2, ingIds['WW-ING-01']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 50, 'ml')`, [r2, ingIds['WW-ING-03']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 10, 'g')`, [r2, ingIds['WW-ING-04']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 35, 'ml')`, [r2, ingIds['WW-ING-06']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r2, ingIds['WW-ING-11']]);
+    )).lastInsertRowid;
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r2, ingIds['WW-ING-01']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 50, 'ml')`, [r2, ingIds['WW-ING-03']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 10, 'g')`, [r2, ingIds['WW-ING-04']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 35, 'ml')`, [r2, ingIds['WW-ING-06']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r2, ingIds['WW-ING-11']]);
 
-    const r3 = dbQuery.run(
+    const r3 = (await dbQuery.run(
       `INSERT INTO recipes (menu_item_name, sku, category, selling_price, description, illustration_key) VALUES (?, ?, ?, ?, ?, ?)`,
       ['Strawberry Sundae Waffle', 'RCP-BERRY', 'Fruit Waffles', 179, 'Topped with ruby strawberry compote and vanilla ice cream scoop.', 'strawberry-topping']
-    ).lastInsertRowid;
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r3, ingIds['WW-ING-01']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 50, 'ml')`, [r3, ingIds['WW-ING-03']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 40, 'g')`, [r3, ingIds['WW-ING-07']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 120, 'ml')`, [r3, ingIds['WW-ING-09']]);
-    dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r3, ingIds['WW-ING-11']]);
+    )).lastInsertRowid;
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 100, 'g')`, [r3, ingIds['WW-ING-01']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 50, 'ml')`, [r3, ingIds['WW-ING-03']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 40, 'g')`, [r3, ingIds['WW-ING-07']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 120, 'ml')`, [r3, ingIds['WW-ING-09']]);
+    await dbQuery.run(`INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit) VALUES (?, ?, 1, 'unit')`, [r3, ingIds['WW-ING-11']]);
 
     // 6. Seed 7 days of historical stock movements & consumption for real interactive charts
     const dayOffsets = [6, 5, 4, 3, 2, 1, 0];
@@ -1099,17 +1148,17 @@ function seedData() {
         const premixQty = Number((1.2 + ((dOff + cId) % 3) * 0.45).toFixed(2));
         const milkQty = Number((0.9 + ((dOff + cId) % 2) * 0.4).toFixed(2));
         const chocoQty = Number((0.5 + ((dOff + cId) % 3) * 0.25).toFixed(2));
-        dbQuery.run(
+        await dbQuery.run(
           `INSERT INTO stock_movements (ingredient_id, location_id, type, quantity, unit_cost, reason, notes, created_by, created_by_name, created_at)
            VALUES (?, ?, 'CONSUMPTION', ?, ?, 'Daily Waffle Prep', 'Auto recipe deduction', ?, ?, ?)`,
           [ingIds['WW-ING-01'], cId, premixQty, 190, staffUser.id, staffUser.name, `${dStr} 15:30:00`]
         );
-        dbQuery.run(
+        await dbQuery.run(
           `INSERT INTO stock_movements (ingredient_id, location_id, type, quantity, unit_cost, reason, notes, created_by, created_by_name, created_at)
            VALUES (?, ?, 'CONSUMPTION', ?, ?, 'Daily Waffle Prep', 'Auto recipe deduction', ?, ?, ?)`,
           [ingIds['WW-ING-03'], cId, milkQty, 68, staffUser.id, staffUser.name, `${dStr} 16:00:00`]
         );
-        dbQuery.run(
+        await dbQuery.run(
           `INSERT INTO stock_movements (ingredient_id, location_id, type, quantity, unit_cost, reason, notes, created_by, created_by_name, created_at)
            VALUES (?, ?, 'CONSUMPTION', ?, ?, 'Daily Waffle Prep', 'Auto recipe deduction', ?, ?, ?)`,
           [ingIds['WW-ING-06'], cId, chocoQty, 340, staffUser.id, staffUser.name, `${dStr} 18:15:00`]
@@ -1120,36 +1169,36 @@ function seedData() {
     // 7. Seed Wastage Records
     const d1 = new Date(today.getTime() - 2 * 86400000).toISOString().slice(0, 10);
     const d0 = today.toISOString().slice(0, 10);
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO wastage_records (ingredient_id, cart_location_id, quantity, unit, estimated_cost, reason, notes, recorded_by, recorded_by_name, wastage_date)
        VALUES (?, ?, 1.5, 'L', 102, 'Spoiled dairy products', 'Cart chiller door left slightly ajar', ?, ?, ?)`,
       [ingIds['WW-ING-03'], c2Id, rahulUser.id, rahulUser.name, d1]
     );
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO wastage_records (ingredient_id, cart_location_id, quantity, unit, estimated_cost, reason, notes, recorded_by, recorded_by_name, wastage_date)
        VALUES (?, ?, 0.4, 'L', 136, 'Spilled ingredients', 'Dispenser bottle slipped during rush hour', ?, ?, ?)`,
       [ingIds['WW-ING-06'], c1Id, staffUser.id, staffUser.name, d0]
     );
 
     // 8. Seed Purchase Orders
-    const po1 = dbQuery.run(
+    const po1 = (await dbQuery.run(
       `INSERT INTO purchase_orders (po_number, supplier_id, destination_location_id, status, total_cost, expected_date, notes, created_by, created_by_name)
        VALUES (?, ?, ?, 'Ordered', ?, ?, ?, ?, ?)`,
       ['PO-8801', s2, whId, 2850, new Date(today.getTime() + 86400000).toISOString().slice(0, 10), 'Morning chilled milk & butter replenishment', whUser.id, whUser.name]
-    ).lastInsertRowid;
-    dbQuery.run(`INSERT INTO purchase_order_items (po_id, ingredient_id, ordered_qty, received_qty, unit, unit_cost) VALUES (?, ?, 25, 0, 'L', 68)`, [po1, ingIds['WW-ING-03']]);
-    dbQuery.run(`INSERT INTO purchase_order_items (po_id, ingredient_id, ordered_qty, received_qty, unit, unit_cost) VALUES (?, ?, 2, 0, 'kg', 520)`, [po1, ingIds['WW-ING-04']]);
+    )).lastInsertRowid;
+    await dbQuery.run(`INSERT INTO purchase_order_items (po_id, ingredient_id, ordered_qty, received_qty, unit, unit_cost) VALUES (?, ?, 25, 0, 'L', 68)`, [po1, ingIds['WW-ING-03']]);
+    await dbQuery.run(`INSERT INTO purchase_order_items (po_id, ingredient_id, ordered_qty, received_qty, unit, unit_cost) VALUES (?, ?, 2, 0, 'kg', 520)`, [po1, ingIds['WW-ING-04']]);
 
     // 9. Seed Notifications
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO notifications (target_role, type, title, message, link) VALUES (?, 'OUT_OF_STOCK', ?, ?, ?)`,
       ['ALL', 'Dark Chocolate Sauce out at Cart #3', 'Campus Plaza Cart #3 has 0 L remaining. Approved transfer TRF-2601 is ready to dispatch.', '/transfers']
     );
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO notifications (target_role, type, title, message, link) VALUES (?, 'EXPIRY', ?, ?, ?)`,
       ['ALL', 'Milk batch nearing expiry', 'Fresh Whole Milk batch BCH-03-2612 expires in 3 days. Prioritize FEFO dispatch.', '/wastage']
     );
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO notifications (target_role, type, title, message, link) VALUES (?, 'REQUEST', ?, ?, ?)`,
       ['WAREHOUSE_MANAGER', '2 pending cart restock requests', 'Riverside Express Cart #2 and Food Street Kiosk #1 are waiting for approval.', '/requests']
     );
@@ -1158,15 +1207,15 @@ function seedData() {
   }
 }
 
-function seedHqData() {
-  const branchCount = Number(dbQuery.get('SELECT COUNT(*) as c FROM hq_branches')?.c || 0);
+async function seedHqData() {
+  const branchCount = Number((await dbQuery.get('SELECT COUNT(*) as c FROM hq_branches'))?.c || 0);
   if (branchCount > 0) return;
 
   console.log('Seeding Waffle HQ central inventory & branch accounts...');
   const branchPassHash = bcrypt.hashSync('cart123', 10);
 
   // Ensure main admin account has role ADMIN
-  dbQuery.run(`UPDATE users SET role = 'ADMIN', name = 'Main Admin' WHERE username = 'admin'`);
+  await dbQuery.run(`UPDATE users SET role = 'ADMIN', name = 'Main Admin' WHERE username = 'admin'`);
 
   const branches = [
     { code: 'WW-001', name: 'Waffle & Whisk — Cart 01', location: 'Food Street Hub, Stall #14', contact: 'Priya Sharma', phone: '+91 98765 00101', user: 'ww001', email: 'cart01@waffleandwhisk.com' },
@@ -1177,18 +1226,18 @@ function seedHqData() {
 
   const branchIds: Record<string, number> = {};
   for (const b of branches) {
-    const bRes = dbQuery.run(
+    const bRes = await dbQuery.run(
       `INSERT INTO hq_branches (branch_code, name, location, contact_person, phone, status) VALUES (?, ?, ?, ?, ?, 'Active')`,
       [b.code, b.name, b.location, b.contact, b.phone]
     );
     const bId = bRes.lastInsertRowid;
     branchIds[b.code] = bId;
 
-    const existingUser = dbQuery.get(`SELECT id FROM users WHERE username = ? OR email = ?`, [b.user, b.email]);
+    const existingUser = await dbQuery.get(`SELECT id FROM users WHERE username = ? OR email = ?`, [b.user, b.email]);
     if (existingUser) {
-      dbQuery.run(`UPDATE users SET role = 'BRANCH', branch_id = ?, name = ? WHERE id = ?`, [bId, b.name, existingUser.id]);
+      await dbQuery.run(`UPDATE users SET role = 'BRANCH', branch_id = ?, name = ? WHERE id = ?`, [bId, b.name, existingUser.id]);
     } else {
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO users (name, email, username, phone, password_hash, role, status, branch_id) VALUES (?, ?, ?, ?, ?, 'BRANCH', 'ACTIVE', ?)`,
         [b.name, b.email, b.user, b.phone, branchPassHash, bId]
       );
@@ -1216,7 +1265,7 @@ function seedHqData() {
   ];
 
   const matIds: Record<string, number> = {};
-  const moveStock = (
+  const moveStock = async (
     sku: string,
     type: string,
     physDelta: number,
@@ -1226,22 +1275,22 @@ function seedHqData() {
     ref?: { orderId: number; branchId: number; actor: string }
   ) => {
     if (!physDelta && !resDelta) return;
-    const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [matIds[sku]]);
+    const inv = await dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [matIds[sku]]);
     const phys = Number(inv.physical_quantity);
     const res = Number(inv.reserved_quantity);
-    dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, reserved_quantity = ? WHERE material_id = ?`, [
+    await dbQuery.run(`UPDATE central_inventory SET physical_quantity = ?, reserved_quantity = ? WHERE material_id = ?`, [
       phys + physDelta,
       res + resDelta,
       matIds[sku],
     ]);
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))`,
       [matIds[sku], type, physDelta, resDelta, phys, phys + physDelta, res, res + resDelta, ref?.orderId ?? null, ref?.branchId ?? null, ref?.actor ?? 'Main Admin', reason, when]
     );
   };
   for (const m of mats) {
-    const mRes = dbQuery.run(
+    const mRes = await dbQuery.run(
       `INSERT INTO hq_materials (sku, name, category, description, image_path, unit, quantity_increment, low_stock_threshold, internal_cost)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [m.sku, m.name, m.cat, m.desc, m.img, m.unit, m.inc, m.min, m.cost]
@@ -1249,13 +1298,13 @@ function seedHqData() {
     const mId = mRes.lastInsertRowid;
     matIds[m.sku] = mId;
 
-    dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [mId]);
-    moveStock(m.sku, 'Stock added', m.phys, 0, '-2 days', 'Opening warehouse stock');
+    await dbQuery.run(`INSERT INTO central_inventory (material_id, physical_quantity, reserved_quantity) VALUES (?, 0, 0)`, [mId]);
+    await moveStock(m.sku, 'Stock added', m.phys, 0, '-2 days', 'Opening warehouse stock');
   }
 
   // Sample orders. Each one is replayed step by step so that order times, stock levels and the ledger all agree.
   type Step = [status: string, when: string, by: 'HQ' | 'BRANCH', note?: string];
-  const seedOrder = (
+  const seedOrder = async (
     num: number,
     code: string,
     notes: string,
@@ -1264,21 +1313,21 @@ function seedHqData() {
   ) => {
     const branchName = branches.find((b) => b.code === code)!.name;
     const orderNumber = `WW-ORD-${String(num).padStart(4, '0')}`;
-    const orderId = dbQuery.run(
+    const orderId = (await dbQuery.run(
       `INSERT INTO hq_orders (order_number, branch_id, requested_by_name, status, notes, idempotency_key, created_at)
        VALUES (?, ?, ?, 'Order Placed', ?, ?, datetime('now', ?))`,
       [orderNumber, branchIds[code], branchName, notes, `SEED-ORD-${num}`, steps[0][1]]
-    ).lastInsertRowid;
+    )).lastInsertRowid;
     for (const [sku, qty] of lines) {
       const m = mats.find((x) => x.sku === sku)!;
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot) VALUES (?, ?, ?, ?, ?, ?)`,
         [orderId, matIds[sku], m.name, m.img, qty, m.unit]
       );
     }
-    steps.forEach(([status, when, by, note], i) => {
+    for (const [i, [status, when, by, note]] of steps.entries()) {
       const actor = by === 'HQ' ? 'Main Admin' : branchName;
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes, created_at) VALUES (?, ?, ?, ?, ?, datetime('now', ?))`,
         [orderId, i ? steps[i - 1][0] : null, status, actor, note || '', when]
       );
@@ -1289,50 +1338,50 @@ function seedHqData() {
         Delivered: 'delivered_at',
       };
       if (column[status]) {
-        dbQuery.run(`UPDATE hq_orders SET status = ?, ${column[status]} = datetime('now', ?) WHERE id = ?`, [status, when, orderId]);
+        await dbQuery.run(`UPDATE hq_orders SET status = ?, ${column[status]} = datetime('now', ?) WHERE id = ?`, [status, when, orderId]);
       }
-      if (status === 'Delivered') dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
+      if (status === 'Delivered') await dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
       for (const [sku, qty] of lines) {
         const ref = { orderId, branchId: branchIds[code], actor };
-        if (status === 'Order Placed') moveStock(sku, 'Stock reserved', 0, qty, when, `Reserved for ${orderNumber}`, ref);
-        if (status === 'Dispatched') moveStock(sku, 'Stock dispatched', -qty, -qty, when, `Dispatched ${orderNumber}`, ref);
+        if (status === 'Order Placed') await moveStock(sku, 'Stock reserved', 0, qty, when, `Reserved for ${orderNumber}`, ref);
+        if (status === 'Dispatched') await moveStock(sku, 'Stock dispatched', -qty, -qty, when, `Dispatched ${orderNumber}`, ref);
       }
-    });
+    }
     return orderId;
   };
 
-  seedOrder(1, 'WW-004', 'Weekend prep', [['MAT-014', 4]], [
+  await seedOrder(1, 'WW-004', 'Weekend prep', [['MAT-014', 4]], [
     ['Order Placed', '-26 hours', 'BRANCH'],
     ['Approved', '-24 hours', 'HQ'],
     ['Preparing', '-23 hours', 'HQ'],
     ['Dispatched', '-22 hours', 'HQ'],
     ['Delivered', '-20 hours', 'BRANCH'],
   ]);
-  const ord3 = seedOrder(2, 'WW-003', 'Afternoon van delivery', [['MAT-011', 2]], [
+  const ord3 = await seedOrder(2, 'WW-003', 'Afternoon van delivery', [['MAT-011', 2]], [
     ['Order Placed', '-6 hours', 'BRANCH'],
     ['Approved', '-5 hours', 'HQ'],
     ['Preparing', '-4 hours', 'HQ'],
     ['Dispatched', '-40 minutes', 'HQ', 'Out for delivery'],
   ]);
-  seedOrder(3, 'WW-001', 'Morning rush replenishment', [['MAT-001', 5], ['MAT-004', 5]], [
+  await seedOrder(3, 'WW-001', 'Morning rush replenishment', [['MAT-001', 5], ['MAT-004', 5]], [
     ['Order Placed', '-3 hours', 'BRANCH'],
     ['Approved', '-2 hours', 'HQ'],
     ['Preparing', '-1 hours', 'HQ', 'Packing crates in warehouse'],
   ]);
-  const ord2 = seedOrder(4, 'WW-002', 'Need chilled milk and boxes before 4 PM', [['MAT-006', 4], ['MAT-013', 2]], [
+  const ord2 = await seedOrder(4, 'WW-002', 'Need chilled milk and boxes before 4 PM', [['MAT-006', 4], ['MAT-013', 2]], [
     ['Order Placed', '-25 minutes', 'BRANCH'],
   ]);
 
   // Seed Notifications
-  dbQuery.run(
+  await dbQuery.run(
     `INSERT INTO hq_notifications (recipient_role, type, related_order_id, title, message) VALUES ('ADMIN', 'ORDER_NEW', ?, 'New order WW-ORD-0004', 'Waffle & Whisk — Cart 02 ordered Fresh Whole Milk (4 Litres) and Waffle Packaging Boxes (2 Boxes).')`,
     [ord2]
   );
-  dbQuery.run(
+  await dbQuery.run(
     `INSERT INTO hq_notifications (recipient_role, type, related_material_id, title, message) VALUES ('ADMIN', 'OUT_OF_STOCK', ?, 'Strawberry Compote Topping is out of stock', 'Central inventory has 0 Bottles available.')`,
     [matIds['MAT-010']]
   );
-  dbQuery.run(
+  await dbQuery.run(
     `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message) VALUES ('BRANCH', ?, 'ORDER_DISPATCHED', ?, 'WW-ORD-0002 is on the way', 'Your order has been dispatched from the central warehouse.')`,
     [branchIds['WW-003'], ord3]
   );

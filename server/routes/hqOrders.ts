@@ -1,8 +1,8 @@
-import { Router, Response } from 'express';
-import { dbQuery } from '../db.js';
+import { Response } from 'express';
+import { attachRows, dbQuery } from '../db.js';
 import { AuthenticatedRequest, authenticateToken } from '../middleware/auth.js';
 import { broadcastEvent } from '../events.js';
-import { HttpError, sendError, text } from '../http.js';
+import { createRouter, HttpError, sendError, text } from '../http.js';
 import { priceOrder } from '../pricing.js';
 import {
   OrderStatus,
@@ -15,7 +15,7 @@ import {
   roundQty,
 } from '../../shared/rules.js';
 
-const router = Router();
+const router = createRouter();
 
 const ORDER_SELECT = `
   SELECT o.*, b.branch_code, b.name as branch_name, b.location as branch_location, b.contact_person, b.phone as branch_phone
@@ -23,28 +23,24 @@ const ORDER_SELECT = `
   JOIN hq_branches b ON o.branch_id = b.id
 `;
 
-function hydrateOrders(orders: any[]) {
-  return orders.map((o) => ({
-    ...o,
-    items: dbQuery.all(`SELECT * FROM hq_order_items WHERE order_id = ? ORDER BY id ASC`, [o.id]),
-    history: dbQuery.all(`SELECT * FROM hq_order_status_history WHERE order_id = ? ORDER BY id ASC`, [o.id]),
-  }));
+async function hydrateOrders(orders: any[]) {
+  return attachRows(await attachRows(orders, 'items', 'hq_order_items'), 'history', 'hq_order_status_history');
 }
 
-function loadOrder(orderId: number) {
-  return hydrateOrders([dbQuery.get(`${ORDER_SELECT} WHERE o.id = ?`, [orderId])])[0];
+async function loadOrder(orderId: number) {
+  return (await hydrateOrders([await dbQuery.get(`${ORDER_SELECT} WHERE o.id = ?`, [orderId])]))[0];
 }
 
-function notifyAdmin(type: string, title: string, message: string, ref: { orderId?: number; materialId?: number }) {
-  dbQuery.run(
+async function notifyAdmin(type: string, title: string, message: string, ref: { orderId?: number; materialId?: number }) {
+  await dbQuery.run(
     `INSERT INTO hq_notifications (recipient_role, type, related_order_id, related_material_id, title, message)
      VALUES ('ADMIN', ?, ?, ?, ?, ?)`,
     [type, ref.orderId ?? null, ref.materialId ?? null, title, message]
   );
 }
 
-function notifyBranch(branchId: number, type: string, orderId: number, title: string, message: string) {
-  dbQuery.run(
+async function notifyBranch(branchId: number, type: string, orderId: number, title: string, message: string) {
+  await dbQuery.run(
     `INSERT INTO hq_notifications (recipient_role, recipient_branch_id, type, related_order_id, title, message)
      VALUES ('BRANCH', ?, ?, ?, ?, ?)`,
     [branchId, type, orderId, title, message]
@@ -53,7 +49,7 @@ function notifyBranch(branchId: number, type: string, orderId: number, title: st
 
 // GET orders (ADMIN sees all with filters; BRANCH sees ONLY its own branch_id)
 // `from` (inclusive) and `to` (exclusive) are ISO instants, so the caller's own day boundaries are respected.
-router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.get('/', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { status, branch_id, search, from, to } = req.query;
   const isAdmin = req.user!.role === 'ADMIN';
 
@@ -96,20 +92,20 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
   }
 
   sql += ` ORDER BY o.id DESC`;
-  return res.json(hydrateOrders(dbQuery.all(sql, params)));
+  return res.json(await hydrateOrders(await dbQuery.all(sql, params)));
 });
 
 // GET single order (Enforces strict branch ownership!)
-router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.get('/:id', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const idParam = String(req.params.id);
-  const order = dbQuery.get(`${ORDER_SELECT} WHERE o.id = ? OR o.order_number = ?`, [Number(idParam) || -1, idParam]);
+  const order = await dbQuery.get(`${ORDER_SELECT} WHERE o.id = ? OR o.order_number = ?`, [Number(idParam) || -1, idParam]);
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
   if (req.user!.role === 'BRANCH' && order.branch_id !== req.user!.branch_id) {
     return res.status(403).json({ error: 'Access denied: You can only view orders belonging to your own branch.' });
   }
 
-  return res.json(hydrateOrders([order])[0]);
+  return res.json((await hydrateOrders([order]))[0]);
 });
 
 /** Merges repeated materials. Throws if any line is unusable. */
@@ -130,13 +126,13 @@ function readItems(items: unknown): Map<number, number> {
 }
 
 // POST what this basket would cost. Saves nothing.
-router.post('/quote', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/quote', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const branch = dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [
+    const branch = await dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [
       req.user!.role === 'BRANCH' ? req.user!.branch_id : Number(req.body.branch_id),
     ]);
     if (!branch) throw new HttpError(400, 'Branch account is required');
-    const priced = priceOrder(branch, readItems(req.body.items));
+    const priced = await priceOrder(branch, readItems(req.body.items));
     if (!priced) return res.json({ charge_type: 'TRANSFER' });
     return res.json({
       charge_type: 'SALE',
@@ -151,7 +147,7 @@ router.post('/quote', authenticateToken, (req: AuthenticatedRequest, res: Respon
 });
 
 // POST confirm & place internal branch order (Atomic reservation + Idempotency protection)
-router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const notes = text(req.body.notes);
   const idempotencyKey = text(req.body.idempotency_key) || null;
 
@@ -163,31 +159,31 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
 
   try {
     const merged = readItems(req.body.items);
-    const outcome = dbQuery.transaction(() => {
+    const outcome = await dbQuery.transaction(async () => {
       // Idempotency protection against double-click or retry (keys belong to one branch only)
       if (idempotencyKey) {
-        const existing = dbQuery.get(`SELECT id, branch_id FROM hq_orders WHERE idempotency_key = ?`, [idempotencyKey]);
+        const existing = await dbQuery.get(`SELECT id, branch_id FROM hq_orders WHERE idempotency_key = ?`, [idempotencyKey]);
         if (existing) {
           if (existing.branch_id !== targetBranchId) throw new HttpError(409, 'Please refresh and submit your basket again.');
-          return { idempotent: true, order: loadOrder(existing.id) };
+          return { idempotent: true, order: await loadOrder(existing.id) };
         }
       }
 
-      const branch = dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [targetBranchId]);
+      const branch = await dbQuery.get(`SELECT * FROM hq_branches WHERE id = ?`, [targetBranchId]);
       if (!branch || branch.status !== 'Active') {
         throw new HttpError(403, 'Branch account is inactive and cannot place orders.');
       }
 
       // Prices come from the database, never from the request. The total the person saw must still be right.
-      const priced = priceOrder(branch, merged);
+      const priced = await priceOrder(branch, merged);
       if (priced && req.body.expected_total_paise !== priced.totals.total_paise) {
         throw new HttpError(409, 'The price has changed. Please check the new total and order again.');
       }
 
-      const nextNum = Number(dbQuery.get(`SELECT COALESCE(MAX(id), 0) as maxId FROM hq_orders`)?.maxId || 0) + 1;
+      const nextNum = Number((await dbQuery.get(`SELECT COALESCE(MAX(id), 0) as maxId FROM hq_orders`))?.maxId || 0) + 1;
       const orderNumber = `WW-ORD-${String(nextNum).padStart(4, '0')}`;
 
-      const orderId = dbQuery.run(
+      const orderId = (await dbQuery.run(
         `INSERT INTO hq_orders (order_number, branch_id, requested_by_user_id, requested_by_name, status, notes, idempotency_key,
            charge_type, gst_status, price_includes_gst, shop_state, place_state, taxable_paise, cgst_paise, sgst_paise, igst_paise, total_paise)
          VALUES (?, ?, ?, ?, 'Order Placed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -196,13 +192,13 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
           priced ? 'SALE' : 'TRANSFER', priced?.rules.gst_status, priced?.rules.price_includes_gst, priced?.rules.shop_state, priced?.rules.place_state,
           priced?.totals.taxable_paise, priced?.totals.cgst_paise, priced?.totals.sgst_paise, priced?.totals.igst_paise, priced?.totals.total_paise,
         ]
-      ).lastInsertRowid;
+      )).lastInsertRowid;
 
       const lowAlerts: Array<{ id: number; name: string; available: number; unit: string }> = [];
 
       // Validate and atomically reserve ALL ingredients
       for (const [matId, qty] of merged.entries()) {
-        const mat = dbQuery.get(
+        const mat = await dbQuery.get(
           `SELECT m.*, ci.physical_quantity, ci.reserved_quantity
            FROM hq_materials m
            JOIN central_inventory ci ON ci.material_id = m.id
@@ -235,7 +231,7 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
         const nextAvail = roundQty(prevPhys - nextRes);
 
         // Atomic conditional reserve update
-        const upd = dbQuery.run(
+        const upd = await dbQuery.run(
           `UPDATE central_inventory
            SET reserved_quantity = ?, updated_at = CURRENT_TIMESTAMP
            WHERE material_id = ? AND ROUND(physical_quantity - reserved_quantity, 4) >= ?`,
@@ -246,7 +242,7 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
         }
 
         const line = priced?.lines.get(matId);
-        dbQuery.run(
+        await dbQuery.run(
           `INSERT INTO hq_order_items (order_id, material_id, material_name_snapshot, image_path_snapshot, quantity, unit_snapshot,
              price_paise, gst_rate, hsn_code, taxable_paise, cgst_paise, sgst_paise, igst_paise, total_paise)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -256,7 +252,7 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
           ]
         );
 
-        dbQuery.run(
+        await dbQuery.run(
           `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason)
            VALUES (?, 'Stock reserved', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [matId, qty, prevPhys, prevPhys, prevRes, nextRes, orderId, targetBranchId, req.user!.name, `Reserved for ${orderNumber}`]
@@ -270,20 +266,20 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
         }
       }
 
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes)
          VALUES (?, NULL, 'Order Placed', ?, ?)`,
         [orderId, req.user!.name, notes]
       );
 
-      notifyAdmin(
+      await notifyAdmin(
         'ORDER_NEW',
         `New order ${orderNumber}`,
         `${branch.name} (${branch.branch_code}) ordered ${merged.size} ${merged.size === 1 ? 'material' : 'materials'}.`,
         { orderId }
       );
       for (const al of lowAlerts) {
-        notifyAdmin(
+        await notifyAdmin(
           al.available <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK',
           al.available <= 0 ? `${al.name} is now out of stock` : `${al.name} is running low`,
           `Available central stock: ${al.available} ${al.unit}.`,
@@ -291,17 +287,17 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
         );
       }
 
-      return { idempotent: false, order: loadOrder(orderId) };
+      return { idempotent: false, order: await loadOrder(orderId) };
     });
 
     if (!outcome.idempotent) {
-      broadcastEvent('inventory:updated', { action: 'reserved' });
-      broadcastEvent(
+      await broadcastEvent('inventory:updated', { action: 'reserved' });
+      await broadcastEvent(
         'order:updated',
         { order_id: outcome.order.id, status: 'Order Placed', branch_id: outcome.order.branch_id },
         { branchId: outcome.order.branch_id }
       );
-      broadcastEvent('notification:created', {}, { role: 'ADMIN' });
+      await broadcastEvent('notification:created', {}, { role: 'ADMIN' });
     }
 
     return res.status(outcome.idempotent ? 200 : 201).json(outcome.order);
@@ -320,11 +316,11 @@ const STATUS_TIMESTAMP: Partial<Record<OrderStatus, string>> = {
 };
 
 /** Move an order's stock: dispatch takes it out of the warehouse, release hands the reservation back. */
-function settleStock(order: any, kind: 'dispatch' | 'release', actor: string, reason: string) {
-  const items = dbQuery.all(`SELECT * FROM hq_order_items WHERE order_id = ?`, [order.id]);
+async function settleStock(order: any, kind: 'dispatch' | 'release', actor: string, reason: string) {
+  const items = await dbQuery.all(`SELECT * FROM hq_order_items WHERE order_id = ?`, [order.id]);
   for (const item of items) {
     const qty = Number(item.quantity);
-    const inv = dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [item.material_id]);
+    const inv = await dbQuery.get(`SELECT * FROM central_inventory WHERE material_id = ?`, [item.material_id]);
     const prevPhys = Number(inv?.physical_quantity ?? 0);
     const prevRes = Number(inv?.reserved_quantity ?? 0);
     if (!inv || prevRes < qty || prevPhys < qty) {
@@ -334,11 +330,11 @@ function settleStock(order: any, kind: 'dispatch' | 'release', actor: string, re
     const physDelta = kind === 'dispatch' ? -qty : 0;
     const nextPhys = roundQty(prevPhys + physDelta);
     const nextRes = roundQty(prevRes - qty);
-    dbQuery.run(
+    await dbQuery.run(
       `UPDATE central_inventory SET physical_quantity = ?, reserved_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE material_id = ?`,
       [nextPhys, nextRes, item.material_id]
     );
-    dbQuery.run(
+    await dbQuery.run(
       `INSERT INTO hq_stock_movements (material_id, transaction_type, physical_delta, reserved_delta, previous_physical, updated_physical, previous_reserved, updated_reserved, order_id, branch_id, responsible_account, reason)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -360,7 +356,7 @@ function settleStock(order: any, kind: 'dispatch' | 'release', actor: string, re
 }
 
 // PATCH update order status (lifecycle is defined once, in shared/rules.ts)
-router.patch('/:id/status', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.patch('/:id/status', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const orderId = Number(req.params.id);
   const status = req.body.status;
   const notes = text(req.body.notes);
@@ -371,8 +367,8 @@ router.patch('/:id/status', authenticateToken, (req: AuthenticatedRequest, res: 
   }
 
   try {
-    const updatedOrder = dbQuery.transaction(() => {
-      const order = dbQuery.get(`${ORDER_SELECT} WHERE o.id = ?`, [orderId]);
+    const updatedOrder = await dbQuery.transaction(async () => {
+      const order = await dbQuery.get(`${ORDER_SELECT} WHERE o.id = ?`, [orderId]);
       if (!order) throw new HttpError(404, 'Order not found');
       if (role === 'BRANCH' && order.branch_id !== req.user!.branch_id) {
         throw new HttpError(403, 'Access denied: Cannot modify another branch order.');
@@ -393,16 +389,16 @@ router.patch('/:id/status', authenticateToken, (req: AuthenticatedRequest, res: 
         throw new HttpError(400, 'Please give the branch a reason for rejecting this order.');
       }
 
-      if (status === 'Dispatched') settleStock(order, 'dispatch', actor, `Dispatched ${order.order_number}`);
+      if (status === 'Dispatched') await settleStock(order, 'dispatch', actor, `Dispatched ${order.order_number}`);
       if (status === 'Cancelled' || status === 'Rejected') {
-        settleStock(order, 'release', actor, `${status} ${order.order_number}`);
+        await settleStock(order, 'release', actor, `${status} ${order.order_number}`);
       }
 
-      dbQuery.run(`UPDATE hq_orders SET status = ?, ${STATUS_TIMESTAMP[status]} = CURRENT_TIMESTAMP WHERE id = ?`, [status, orderId]);
+      await dbQuery.run(`UPDATE hq_orders SET status = ?, ${STATUS_TIMESTAMP[status]} = CURRENT_TIMESTAMP WHERE id = ?`, [status, orderId]);
       if (status === 'Delivered') {
-        dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
+        await dbQuery.run(`UPDATE hq_orders SET delivered_by_name = ? WHERE id = ?`, [actor, orderId]);
       }
-      dbQuery.run(
+      await dbQuery.run(
         `INSERT INTO hq_order_status_history (order_id, previous_status, updated_status, updated_by, notes) VALUES (?, ?, ?, ?, ?)`,
         [orderId, prev, status, actor, notes]
       );
@@ -412,9 +408,9 @@ router.patch('/:id/status', authenticateToken, (req: AuthenticatedRequest, res: 
       const suffix = notes ? ` Note: ${notes}` : '';
       if (role === 'BRANCH') {
         if (status === 'Delivered') {
-          notifyAdmin('ORDER_DELIVERED', `${num} delivered`, `${order.branch_name} confirmed receipt.`, { orderId });
+          await notifyAdmin('ORDER_DELIVERED', `${num} delivered`, `${order.branch_name} confirmed receipt.`, { orderId });
         } else {
-          notifyAdmin('ORDER_CANCELLED', `${num} cancelled`, `${order.branch_name} cancelled this order. Its reserved stock is available again.`, { orderId });
+          await notifyAdmin('ORDER_CANCELLED', `${num} cancelled`, `${order.branch_name} cancelled this order. Its reserved stock is available again.`, { orderId });
         }
       } else {
         const messages: Partial<Record<OrderStatus, [string, string, string]>> = {
@@ -425,16 +421,16 @@ router.patch('/:id/status', authenticateToken, (req: AuthenticatedRequest, res: 
           Rejected: ['ORDER_REJECTED', `${num} rejected`, `Reason: ${notes}`],
         };
         const [type, title, message] = messages[status]!;
-        notifyBranch(order.branch_id, type, orderId, title, message);
+        await notifyBranch(order.branch_id, type, orderId, title, message);
       }
 
       return loadOrder(orderId);
     });
 
     const target = { branchId: updatedOrder.branch_id };
-    if (['Dispatched', 'Cancelled', 'Rejected'].includes(status)) broadcastEvent('inventory:updated', { action: status });
-    broadcastEvent('order:updated', { order_id: orderId, status, branch_id: updatedOrder.branch_id }, target);
-    broadcastEvent('notification:created', {}, target);
+    if (['Dispatched', 'Cancelled', 'Rejected'].includes(status)) await broadcastEvent('inventory:updated', { action: status });
+    await broadcastEvent('order:updated', { order_id: orderId, status, branch_id: updatedOrder.branch_id }, target);
+    await broadcastEvent('notification:created', {}, target);
 
     return res.json(updatedOrder);
   } catch (err) {

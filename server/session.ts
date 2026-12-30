@@ -10,16 +10,16 @@ export interface TokenPayload {
   v?: number;
 }
 
-export function issueToken(userId: number): string {
-  const v = Number(dbQuery.get('SELECT token_version FROM users WHERE id = ?', [userId])?.token_version || 0);
+export async function issueToken(userId: number): Promise<string> {
+  const v = Number((await dbQuery.get('SELECT token_version FROM users WHERE id = ?', [userId]))?.token_version || 0);
   return jwt.sign({ id: userId, v } satisfies TokenPayload, JWT_SECRET, { expiresIn: '24h' });
 }
 
 export const readToken = (token: string) => jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as TokenPayload;
 
 /** Cancels every login token this account has, on every device, and closes its live connections. */
-export function endSessions(userId: number) {
-  dbQuery.run('UPDATE users SET token_version = token_version + 1 WHERE id = ?', [userId]);
+export async function endSessions(userId: number) {
+  await dbQuery.run('UPDATE users SET token_version = token_version + 1 WHERE id = ?', [userId]);
   closeUserStreams(userId);
 }
 

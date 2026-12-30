@@ -1,4 +1,5 @@
 import path from 'path';
+import { tursoUrl } from './security.js';
 import { cancelRestore, createBackup, listBackups, stageRestore } from './backup.js';
 import { backupDir } from './paths.js';
 
@@ -12,7 +13,9 @@ function printBackups() {
 }
 
 try {
-  if (command === 'backup') {
+  if (tursoUrl) {
+    throw new Error('The shop\'s data is online, in Turso, which keeps its own backups. See "Backups" in README.md.');
+  } else if (command === 'backup') {
     console.log(`Backup saved: ${path.join(backupDir, (await createBackup()).name)}`);
   } else if (!which) {
     printBackups();

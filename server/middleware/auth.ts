@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { dbQuery } from '../db.js';
-import { readToken } from '../session.js';
+import { TokenPayload, readToken } from '../session.js';
 
 export type AppRole = 'ADMIN' | 'BRANCH';
 export type CanonicalRole = 'ADMIN' | 'BRANCH';
@@ -27,7 +27,7 @@ export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
 }
 
-export function authenticateToken(req: AuthenticatedRequest, res: Response, next: NextFunction): any {
+export async function authenticateToken(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<any> {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
 
@@ -35,10 +35,16 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
     return res.status(401).json({ error: 'Access token required' });
   }
 
+  let decoded: TokenPayload;
   try {
-    const decoded = readToken(token);
+    decoded = readToken(token);
+  } catch {
+    return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+  }
+
+  try {
     // Verify active user & active branch in DB on every request
-    const dbUser = dbQuery.get(
+    const dbUser = await dbQuery.get(
       `SELECT u.id, u.name, u.email, u.username, u.role, u.status, u.branch_id, u.token_version,
               b.branch_code, b.name as branch_name, b.status as branch_status, b.ownership as branch_ownership
        FROM users u
@@ -72,8 +78,9 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
       branch_ownership: dbUser.branch_ownership || null,
     };
     return next();
-  } catch {
-    return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+  } catch (err) {
+    // The database could not answer. That says nothing about the session, so don't sign anyone out.
+    return next(err);
   }
 }
 
